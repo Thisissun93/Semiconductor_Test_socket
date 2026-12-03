@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Semiconductor Test Socket — 러버 소켓 공정 데이터 뷰어</title>
+<meta name="description" content="러버 테스트 소켓 공정 데이터 뷰어: 핀별 CRES 맵, LOT 추적, CAPA what-if. 모든 수치는 합성 데이터입니다.">
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="app">
+  <nav class="side" aria-label="주 메뉴">
+    <div class="brand">Semiconductor Test Socket</div>
+    <div class="brand-sub">러버 소켓 공정 데이터 뷰어 · 데모</div>
+    <button type="button" class="nav" data-tab="overview" aria-current="page">0. 개요</button>
+    <button type="button" class="nav" data-tab="pinmap">A. 핀 맵 분석</button>
+    <button type="button" class="nav" data-tab="trace">B. LOT 추적</button>
+    <button type="button" class="nav" data-tab="capa">C. CAPA 시뮬레이터</button>
+    <p class="side-note">모든 수치는 공개 특허·논문의 메커니즘으로 만든 합성 데이터입니다. 실제 라인 데이터가 아닙니다.</p>
+  </nav>
+  <main id="main" class="main" tabindex="-1"></main>
+</div>
+<div id="tip" class="tip" role="tooltip" hidden></div>
+<script type="module" src="src/app.js"></script>
+<noscript>이 페이지는 JavaScript가 필요합니다.</noscript>
+</body>
+</html>
