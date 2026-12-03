@@ -184,3 +184,22 @@ test('CSV: 볼 이름을 만들 수 없는 행 번호는 받지 않는다', () =
   assert.ok(r.errors.some((e) => e.includes('3행') && e.includes('행 번호')));
   assert.doesNotThrow(() => ballName(r.grid.length - 1, 0));
 });
+
+test('군집형: 가장자리 근처의 국소 덩어리도 찾는다', () => {
+  for (const [r0, c0] of [[1, 11], [0, 0], [28, 29], [11, 11]]) {
+    const g = generateSocket({ pattern: 'stable', warpMm: 0.02, seed: 1 }).map((row, r) => row.map((v, c) => (r >= r0 && r < r0 + 3 && c >= c0 && c < c0 + 3 ? v + 20 : v)));
+    const res = classifyPattern(g);
+    assert.equal(res.pattern, 'cluster', `행 ${r0 + 1}, 열 ${c0 + 1}`);
+    assert.equal(res.clusterSize, 9);
+  }
+});
+
+test('CAPA: 기준 처리능력이 0이면 증감률은 null', () => {
+  const steps = DEFAULT_STEPS.map((s, i) => (i === 0 ? { ...s, machines: 0 } : s));
+  const a = scenario(steps, DEFAULT_HOURS, DEFAULT_DEMAND, steps[0].name, { reworkRate: 0 });
+  const b = scenario(steps, DEFAULT_HOURS, DEFAULT_DEMAND, steps[0].name, { machines: 1 });
+  assert.equal(a.base.capacity, 0);
+  assert.equal(a.deltaPct, null);
+  assert.equal(b.deltaPct, null);
+  assert.ok(b.delta > 0 && Number.isFinite(b.delta));
+});

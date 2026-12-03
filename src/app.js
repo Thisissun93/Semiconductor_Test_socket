@@ -422,7 +422,7 @@ function renderCapa() {
     const bnStep = state.steps.find((s) => s.name === bnName);
     const sA = scenario(state.steps, state.hours, state.demand, bnName, { reworkRate: Math.max(0, bnStep.reworkRate - 0.028) });
     const sB = scenario(state.steps, state.hours, state.demand, bnName, { machines: bnStep.machines + 1 });
-    const card = (name, desc, r, delta, dp) => `<div><strong>${name}</strong><span class="muted">${desc}</span><span style="font-size:22px;font-weight:700">${int(r.capacity)} 개/월</span>${delta === null ? '<span class="muted">기준</span>' : `<span class="ok">${delta >= 0 ? '+' : ''}${int(delta)} 개/월 (${dp.toFixed(1)}%)</span>`}<span class="muted">병목: ${esc(r.bottleneck)}</span></div>`;
+    const card = (name, desc, r, delta, dp) => `<div><strong>${name}</strong><span class="muted">${desc}</span><span style="font-size:22px;font-weight:700">${int(r.capacity)} 개/월</span>${delta === null ? '<span class="muted">기준</span>' : `<span class="ok">${delta >= 0 ? '+' : ''}${int(delta)} 개/월 (${dp === null ? '기준 0 · 증감률 계산 불가' : `${dp.toFixed(1)}%`})</span>`}<span class="muted">병목: ${esc(r.bottleneck)}</span></div>`;
     body = `
     <section class="card" aria-label="결과">
       <div class="head"><h2>단계별 부하율</h2><span class="muted">부하율[%] = 월 수요[개/월] ÷ 월 처리능력[개/월] · 95% 이상 주황</span></div>

@@ -174,13 +174,15 @@ export function classifyPattern(grid) {
   };
   const stripeScore = clamp((Math.max(bump(rows), bump(cols)) / mad - 2) / 4);
 
-  // 군집형: 이웃끼리 붙어 있는 이상 핀 덩어리(4핀 이상)의 크기.
+  // 군집형: 이웃끼리 붙어 있는 이상 핀 덩어리(4핀 이상)의 크기. 맵 전체를 본다.
+  // 가장자리형의 바깥 고리처럼 길거나 속이 빈 덩어리는 군집이 아니므로,
+  // 테두리 상자 안을 절반 이상 채우고(조밀) 한 변이 맵의 40% 미만인 덩어리만 센다.
   const hot = (r, c) => grid[r][c] !== null && grid[r][c] > med + 4 * mad;
   const seen = new Set();
   let biggest = 0;
   let hotCount = 0;
   for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) if (hot(r, c)) hotCount++;
-  for (let r = ring; r < R - ring; r++) for (let c = ring; c < C - ring; c++) {
+  for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) {
     const key = r * C + c;
     if (seen.has(key) || !hot(r, c)) continue;
     let size = 0;
@@ -195,15 +197,15 @@ export function classifyPattern(grid) {
         const ny = y + dy;
         const nx = x + dx;
         const k = ny * C + nx;
-        if (ny < ring || nx < ring || ny >= R - ring || nx >= C - ring || seen.has(k) || !hot(ny, nx)) continue;
+        if (ny < 0 || nx < 0 || ny >= R || nx >= C || seen.has(k) || !hot(ny, nx)) continue;
         seen.add(k);
         stack.push([ny, nx]);
       }
     }
-    // 한 줄로 길게 이어진 덩어리는 군집이 아니라 줄무늬로 본다.
-    const span = Math.max(y1 - y0 + 1, x1 - x0 + 1);
-    const thin = Math.min(y1 - y0 + 1, x1 - x0 + 1) <= 2 && span >= 0.4 * Math.min(R, C);
-    if (!thin) biggest = Math.max(biggest, size);
+    const h = y1 - y0 + 1;
+    const w = x1 - x0 + 1;
+    const compact = size / (h * w) >= 0.5 && Math.max(h, w) < 0.4 * Math.min(R, C);
+    if (compact) biggest = Math.max(biggest, size);
   }
   const clusterScore = biggest >= 4 ? clamp(biggest / 16) : 0;
 

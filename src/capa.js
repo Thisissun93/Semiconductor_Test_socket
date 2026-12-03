@@ -34,7 +34,9 @@ export function scenario(steps, hoursPerMonth, demandPerMonth, stepName, patch) 
   const base = lineCapacity(steps, hoursPerMonth, demandPerMonth);
   const changed = steps.map((s) => (s.name === stepName ? { ...s, ...patch } : s));
   const next = lineCapacity(changed, hoursPerMonth, demandPerMonth);
-  return { base, next, delta: next.capacity - base.capacity, deltaPct: (next.capacity / base.capacity - 1) * 100 };
+  // 기준 처리능력이 0이면(설비 0대 등) 증감률을 정의할 수 없으므로 null로 둔다.
+  const deltaPct = base.capacity > 0 ? (next.capacity / base.capacity - 1) * 100 : null;
+  return { base, next, delta: next.capacity - base.capacity, deltaPct };
 }
 
 export const DEFAULT_STEPS = [
