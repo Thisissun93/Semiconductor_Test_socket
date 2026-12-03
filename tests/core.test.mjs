@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { rowName, ballName, parseBallName, toView, parsePinCsv, summarize, classifyPattern, PATTERN_INFO } from '../src/pinmap.js';
+import { rowName, ballName, parseBallName, toView, parsePinCsv, summarize, classifyPattern, PATTERN_INFO, MAX_CRES_MOHM } from '../src/pinmap.js';
 import { imrLimits, checkRules, limitOrderWarning } from '../src/spc.js';
 import { stepCapacity, lineCapacity, scenario, validateStep, DEFAULT_STEPS, DEFAULT_HOURS, DEFAULT_DEMAND } from '../src/capa.js';
 import { generateSocket, generateLot, baselineSocketMax, cresAtStroke, defectSeverity, rng, LOT_DEFS, SPEC, TRACE } from '../src/data.js';
@@ -75,7 +75,8 @@ test('패턴 판정: 합성 데이터 5종을 각각 맞힌다', () => {
 
 test('패턴 판정: 작은 맵은 판정하지 않고, 모든 패턴에 설명이 있다', () => {
   assert.equal(classifyPattern([[1, 2], [3, 4]]).pattern, 'insufficient');
-  for (const k of ['edge', 'center', 'cluster', 'stripe', 'random', 'none']) assert.ok(PATTERN_INFO[k].label);
+  for (const k of ['edge', 'center', 'cluster', 'stripe', 'random', 'none', 'insufficient']) assert.ok(PATTERN_INFO[k].label);
+  assert.ok(PATTERN_INFO[classifyPattern([[1, 2], [3, 4]]).pattern], '작은 맵의 판정 결과에도 화면 설명이 있다');
 });
 
 test('I-MR 관리한계: CL ± 2.66 × MR̄', () => {
@@ -158,4 +159,19 @@ test('합성 LOT: 정상 LOT은 관리 상태, drift LOT은 뒤쪽 소켓부터 
   assert.ok(flags.slice(0, 8).every((f) => !f.includes('UCL 초과')), '앞쪽 소켓은 관리 상태');
   assert.ok(flags.slice(-4).every((f) => f.includes('UCL 초과')), '뒤쪽 소켓은 UCL 초과');
   assert.throws(() => defectSeverity('zzz', 0, 24, rng(1)));
+});
+
+test('줄무늬형: 가장자리 근처 2·3번째 줄의 결함도 찾는다', () => {
+  for (const col of [1, 2, 30]) {
+    const g = generateSocket({ pattern: 'stable', warpMm: 0.02, seed: 1 }).map((row) => row.map((v, c) => (c === col ? v + 20 : v)));
+    assert.equal(classifyPattern(g).pattern, 'stripe', `열 ${col + 1}`);
+  }
+  const g = generateSocket({ pattern: 'stable', warpMm: 0.02, seed: 2 }).map((row, r) => (r === 1 ? row.map((v) => v + 20) : row));
+  assert.equal(classifyPattern(g).pattern, 'stripe', '2번째 행');
+});
+
+test('CSV: 측정 범위를 벗어난 큰 값은 받지 않는다', () => {
+  const r = parsePinCsv(`ball,cres_mohm\nA1,40\nA2,1e8\nA3,${MAX_CRES_MOHM}`);
+  assert.deepEqual(r.grid, [[40, null, MAX_CRES_MOHM]]);
+  assert.ok(r.errors.some((e) => e.includes('3행') && e.includes('측정 범위')));
 });

@@ -43,6 +43,9 @@ export function toView(grid, view) {
   return grid.map((row) => row.slice().reverse());
 }
 
+// 이보다 큰 값은 오픈(단선)이거나 단위 착오(Ω, μΩ)로 보고 받지 않는다.
+export const MAX_CRES_MOHM = 100000;
+
 // CSV 형식: 헤더 ball,cres_mohm 또는 row,col,cres_mohm (row·col은 1부터).
 export function parsePinCsv(text) {
   const errors = [];
@@ -75,6 +78,7 @@ export function parsePinCsv(text) {
     const v = Number(f[iVal]);
     if (f[iVal] === '' || !Number.isFinite(v)) { errors.push(`${lineNo}행: CRES 값이 숫자가 아닙니다.`); continue; }
     if (v < 0) { errors.push(`${lineNo}행: CRES는 음수일 수 없습니다 (${v} mΩ).`); continue; }
+    if (v > MAX_CRES_MOHM) { errors.push(`${lineNo}행: CRES ${v} mΩ는 측정 범위(${MAX_CRES_MOHM.toLocaleString('en-US')} mΩ = 100 Ω 이하)를 벗어납니다. 단위(mΩ)를 확인하세요.`); continue; }
     const key = `${pos.row},${pos.col}`;
     if (cells.has(key)) { errors.push(`${lineNo}행: ${ballName(pos.row, pos.col)} 핀이 중복되었습니다.`); continue; }
     cells.set(key, v);
@@ -155,9 +159,11 @@ export function classifyPattern(grid) {
   const lineMedians = (getLine, count) => Array.from({ length: count }, (_, i) => median(getLine(i).filter((x) => x !== null)));
   const rows = lineMedians((i) => grid[i], R);
   const cols = lineMedians((j) => grid.map((row) => row[j]), C);
+  // 양옆 줄이 있는 모든 줄(첫 줄·끝 줄 제외)을 본다. 가장자리형처럼 볼록하게 커지는
+  // 기울기에서는 이 값이 음수가 되므로 가장자리 근처 줄을 봐도 오판하지 않는다.
   const bump = (arr) => {
     let best = 0;
-    for (let i = ring; i < arr.length - ring; i++) {
+    for (let i = 1; i < arr.length - 1; i++) {
       const d = arr[i] - (arr[i - 1] + arr[i + 1]) / 2;
       if (d > best) best = d;
     }
@@ -250,6 +256,11 @@ export const PATTERN_INFO = {
       { name: '조립 정렬 오차', where: '⑦ 프레임·PI 조립', data: '정렬 비전 데이터, 지그 사용 횟수' },
       { name: '검사 프로브 한 줄 마모', where: '⑧ 검사', data: '프로브 사용 횟수, 골든 샘플 재측정' },
     ],
+  },
+  insufficient: {
+    label: '판정 불가 (6×6 미만)',
+    why: '핀 맵이 6×6보다 작아 위치 패턴을 판정하지 않습니다. 통계와 규격 초과 여부만 확인하세요.',
+    causes: [],
   },
   none: {
     label: '뚜렷한 패턴 없음',

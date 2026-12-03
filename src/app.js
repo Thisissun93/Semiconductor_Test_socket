@@ -116,7 +116,13 @@ function renderOverview() {
       }).join('')}</tbody>
     </table></div>
   </section>`;
-  $main.querySelectorAll('[data-go]').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.go)));
+  // 단계 상태는 기준 LOT(lots[0])로 계산하므로, 상세 화면도 그 LOT으로 연다.
+  $main.querySelectorAll('[data-go]').forEach((b) => b.addEventListener('click', () => {
+    state.lot = lots[0].id;
+    state.socket = lots[0].worst;
+    state.upload = null;
+    setTab(b.dataset.go);
+  }));
   $main.querySelectorAll('[data-lot]').forEach((b) => b.addEventListener('click', () => { state.lot = b.dataset.lot; state.socket = curLotWorst(); state.upload = null; setTab('pinmap'); }));
 }
 
@@ -312,8 +318,12 @@ function histogram(grid) {
     const fill = from >= SPEC.usl ? '#dc2626' : from + w > SPEC.internal ? '#f59e0b' : '#93c5fd';
     return `<rect x="${X(from) + 1}" y="${B - h}" width="${Math.max(1, X(from + w) - X(from) - 2)}" height="${h}" fill="${fill}"><title>${f1(from)}~${f1(from + w)} mΩ: ${n}핀</title></rect>`;
   }).join('');
+  // 눈금 간격은 범위에 맞춰 1·2·5×10ⁿ 중에서 골라 눈금 수를 10개 안팎으로 묶는다.
+  const raw = (hi - lo) / 8;
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 5, 10].map((k) => k * mag).find((k) => k >= raw);
   const ticks = [];
-  for (let t = Math.ceil(lo / 10) * 10; t <= hi; t += 10) ticks.push(`<text x="${X(t)}" y="${B + 18}" font-size="12" text-anchor="middle" fill="#475569">${t}</text>`);
+  for (let t = Math.ceil(lo / step) * step; t <= hi && ticks.length < 20; t += step) ticks.push(`<text x="${X(t)}" y="${B + 18}" font-size="12" text-anchor="middle" fill="#475569">${t}</text>`);
   return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="핀별 CRES 히스토그램과 규격선" style="width:100%;height:auto">
     <line x1="${L}" x2="${W - 10}" y1="${B}" y2="${B}" stroke="#cbd5e1"/>${bars}${ticks.join('')}
     <text x="${L - 6}" y="${B - 140}" font-size="11" text-anchor="end" fill="#475569">${peak}핀</text>
