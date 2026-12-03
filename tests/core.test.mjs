@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { rowName, ballName, parseBallName, toView, parsePinCsv, summarize, classifyPattern, PATTERN_INFO, MAX_CRES_MOHM } from '../src/pinmap.js';
+import { rowName, ballName, parseBallName, toView, parsePinCsv, summarize, classifyPattern, PATTERN_INFO, MAX_CRES_MOHM, MAX_ROWS } from '../src/pinmap.js';
 import { imrLimits, checkRules, limitOrderWarning } from '../src/spc.js';
 import { stepCapacity, lineCapacity, scenario, validateStep, DEFAULT_STEPS, DEFAULT_HOURS, DEFAULT_DEMAND } from '../src/capa.js';
 import { generateSocket, generateLot, baselineSocketMax, cresAtStroke, defectSeverity, rng, LOT_DEFS, SPEC, TRACE } from '../src/data.js';
@@ -174,4 +174,13 @@ test('CSV: 측정 범위를 벗어난 큰 값은 받지 않는다', () => {
   const r = parsePinCsv(`ball,cres_mohm\nA1,40\nA2,1e8\nA3,${MAX_CRES_MOHM}`);
   assert.deepEqual(r.grid, [[40, null, MAX_CRES_MOHM]]);
   assert.ok(r.errors.some((e) => e.includes('3행') && e.includes('측정 범위')));
+});
+
+test('CSV: 볼 이름을 만들 수 없는 행 번호는 받지 않는다', () => {
+  assert.equal(MAX_ROWS, 420);
+  assert.equal(rowName(MAX_ROWS - 1), 'YY');
+  const r = parsePinCsv(`row,col,cres_mohm\n1,1,40\n${MAX_ROWS + 1},2,41\n${MAX_ROWS},1,42`);
+  assert.equal(r.grid.length, MAX_ROWS);
+  assert.ok(r.errors.some((e) => e.includes('3행') && e.includes('행 번호')));
+  assert.doesNotThrow(() => ballName(r.grid.length - 1, 0));
 });

@@ -3,6 +3,8 @@
 
 // BGA 볼 이름 관례: 헷갈리기 쉬운 I·O·Q·S·X·Z는 행 문자로 쓰지 않는다.
 const ROW_LETTERS = 'ABCDEFGHJKLMNPRTUVWY'.split('');
+// 한 글자 20행 + 두 글자 400행. 볼 이름을 만들 수 있는 최대 행 수.
+export const MAX_ROWS = ROW_LETTERS.length + ROW_LETTERS.length ** 2;
 
 export function rowName(r) {
   if (!Number.isInteger(r) || r < 0) throw new RangeError(`행 번호가 올바르지 않습니다: ${r}`);
@@ -75,6 +77,7 @@ export function parsePinCsv(text) {
       if (!Number.isInteger(r) || !Number.isInteger(c) || r < 1 || c < 1) { errors.push(`${lineNo}행: row·col은 1 이상의 정수여야 합니다.`); continue; }
       pos = { row: r - 1, col: c - 1 };
     }
+    if (pos.row >= MAX_ROWS) { errors.push(`${lineNo}행: 행 번호는 ${MAX_ROWS}까지 지원합니다(볼 이름 A~YY).`); continue; }
     const v = Number(f[iVal]);
     if (f[iVal] === '' || !Number.isFinite(v)) { errors.push(`${lineNo}행: CRES 값이 숫자가 아닙니다.`); continue; }
     if (v < 0) { errors.push(`${lineNo}행: CRES는 음수일 수 없습니다 (${v} mΩ).`); continue; }
