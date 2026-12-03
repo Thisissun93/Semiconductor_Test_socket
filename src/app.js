@@ -1,0 +1,482 @@
+// 화면 그리기. 계산은 pinmap.js · spc.js · capa.js · trace.js에 두고 여기서는 표시만 한다.
+import { ballName, toView, parsePinCsv, summarize, classifyPattern, PATTERN_INFO } from './pinmap.js';
+import { imrLimits, checkRules, limitOrderWarning } from './spc.js';
+import { lineCapacity, scenario, validateStep, DEFAULT_STEPS, DEFAULT_HOURS, DEFAULT_DEMAND } from './capa.js';
+import { SPEC, LOT_DEFS, TRACE, generateLot, baselineSocketMax } from './data.js';
+import { evaluate } from './trace.js';
+
+const $main = document.getElementById('main');
+const $tip = document.getElementById('tip');
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const f1 = (x) => (Number.isFinite(x) ? x.toFixed(1) : '–');
+const int = (x) => Math.round(x).toLocaleString('ko-KR');
+const pct = (x, d = 1) => `${(x * 100).toFixed(d)}%`;
+const COLOR_MIN = 30; // mΩ, 색 범위
+const COLOR_MAX = 70;
+
+// ---------- 데이터 준비(합성) ----------
+const lots = LOT_DEFS.map((def) => {
+  const sockets = generateLot(def);
+  const votes = {};
+  for (const s of sockets) {
+    s.pattern = classifyPattern(s.grid);
+    votes[s.pattern.pattern] = (votes[s.pattern.pattern] || 0) + 1;
+  }
+  // LOT 대표 패턴: 패턴이 나온 소켓 중 가장 많은 것. 모두 정상이면 '뚜렷한 패턴 없음'.
+  const found = Object.entries(votes).filter(([k]) => k !== 'none').sort((a, b) => b[1] - a[1]);
+  const pattern = found.length ? found[0][0] : 'none';
+  const patternCount = found.length ? found[0][1] : 0;
+  const pass = sockets.filter((s) => s.max <= SPEC.usl).length;
+  const worst = sockets.reduce((w, s, i) => (s.max > sockets[w].max ? i : w), 0);
+  return { ...def, sockets, pattern, patternCount, worst, fpy: pass / sockets.length, maxCres: Math.max(...sockets.map((s) => s.max)) };
+});
+const baseline = imrLimits(baselineSocketMax());
+
+const state = {
+  tab: 'overview',
+  lot: lots[0].id,
+  socket: lots[0].worst,
+  view: 'top',
+  upload: null, // { name, grid, errors }
+  steps: DEFAULT_STEPS.map((s) => ({ ...s })),
+  hours: DEFAULT_HOURS,
+  demand: DEFAULT_DEMAND,
+};
+
+function curLot() { return lots.find((l) => l.id === state.lot); }
+function curLotWorst() { return curLot().worst; }
+
+// ---------- 공통 ----------
+function header(title, extra = '') {
+  return `<header class="head"><h1>${title}</h1><span class="badge">합성 데이터 · DEMO</span>${extra}</header>`;
+}
+
+function setTab(tab) {
+  state.tab = tab;
+  document.querySelectorAll('.nav').forEach((b) => (b.dataset.tab === tab ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current')));
+  render();
+  $main.focus({ preventScroll: true });
+  window.scrollTo(0, 0);
+}
+document.querySelectorAll('.nav').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.tab)));
+
+// ---------- 0. 개요 ----------
+function traceResults(lotId) {
+  const t = TRACE[lotId];
+  return t ? t.rows.map((r) => ({ ...r, res: evaluate(r) })) : [];
+}
+
+function renderOverview() {
+  const allSockets = lots.flatMap((l) => l.sockets);
+  const pins = allSockets.flatMap((s) => s.grid.flat());
+  const meanCres = pins.reduce((a, b) => a + b, 0) / pins.length;
+  const overUslSockets = allSockets.filter((s) => s.max > SPEC.usl).length;
+  const overIntPins = pins.filter((v) => v > SPEC.internal).length;
+  const fpy = allSockets.filter((s) => s.max <= SPEC.usl).length / allSockets.length;
+  let cap;
+  try { cap = lineCapacity(state.steps, state.hours, state.demand); } catch { cap = null; }
+  const bn = cap ? cap.rows.find((r) => r.name === cap.bottleneck) : null;
+  const rework = state.steps.find((s) => s.name.startsWith('⑦'));
+
+  const tr = traceResults(lots[0].id);
+  const stepDefs = [['①', '소재 입고'], ['②', '배합'], ['③', '시트·하우징'], ['④', '충진·금형'], ['⑤', '자기장 정렬'], ['⑥', '가열 경화'], ['⑦', '탈형·후가공'], ['⑧', '검사']];
+  const steps = stepDefs.map(([no, name]) => {
+    const fails = tr.filter((r) => r.step.startsWith(no) && !r.res.ok);
+    const isBn = cap && cap.bottleneck.includes(no) && bn.load >= 0.95;
+    if (isBn) return { no, name, state: '병목', detail: `부하율 ${pct(bn.load)}`, warn: true, tab: 'capa' };
+    if (fails.length) return { no, name, state: '주의', detail: `${fails.map((f) => f.item.replace(/\(.*\)/, '')).join(', ')} 이탈 ${fails.length}건`, warn: true, tab: 'trace' };
+    return { no, name, state: '정상', detail: '경보 0건', warn: false, tab: 'trace' };
+  });
+
+  $main.innerHTML = `
+  ${header('공정 개요', `<span class="muted">LOT ${lots.length}개 · 소켓 ${allSockets.length}개 · 핀 ${int(pins.length)}개</span>`)}
+  <section class="kpis" aria-label="핵심 지표">
+    ${kpi('1차 합격률', pct(fpy), `합격 소켓 ÷ 검사 소켓 · 합격 = 최대 CRES ≤ USL ${f1(SPEC.usl)} mΩ`, fpy < 0.95)}
+    ${kpi('CRES 평균', `${f1(meanCres)} mΩ`, '전체 핀 평균 · 4단자 · 25 ℃')}
+    ${kpi('USL 초과 소켓', `${overUslSockets}개`, `USL ${f1(SPEC.usl)} mΩ 초과 핀이 1개 이상`, overUslSockets > 0)}
+    ${kpi('내부 기준 초과 핀', `${int(overIntPins)}개`, `${pct(overIntPins / pins.length, 2)} · 기준 ${f1(SPEC.internal)} mΩ`, overIntPins > 0)}
+    ${kpi('⑦ 재작업률', pct(rework.reworkRate), '재작업 수 ÷ 투입 수 (C 화면 입력값)')}
+    ${cap ? kpi('병목 부하율', pct(bn.load), `${esc(cap.bottleneck)} · 월 수요 ÷ 월 처리능력`, bn.load >= 0.95) : kpi('병목 부하율', '입력 오류', 'C 화면의 입력값을 확인하세요', true)}
+  </section>
+  <section class="card" aria-label="공정 8단계 상태">
+    <div class="head"><h2>공정 8단계 상태</h2><span class="muted">기준 LOT ${esc(lots[0].id)} · 정상 = 경보 0건 · 주의 = 실측 이탈 1건 이상 · 병목 = 부하율 95% 이상 · 누르면 상세 화면으로 이동</span></div>
+    <div class="steps">${steps.map((s) => `
+      <button type="button" class="step ${s.warn ? 'warn' : ''}" data-go="${s.tab}">
+        <span class="muted">${s.no}</span><strong>${s.name}</strong>
+        <span class="s ${s.warn ? 'bad' : 'ok'}">${s.state}</span><span class="muted">${esc(s.detail)}</span>
+      </button>`).join('')}</div>
+  </section>
+  <section class="card" aria-label="LOT 목록">
+    <div class="head"><h2>LOT 목록</h2><span class="muted">LOT을 누르면 핀 맵으로 이동</span></div>
+    <div class="scroll"><table>
+      <thead><tr><th>LOT</th><th>제품</th><th>1차 합격률 [%]</th><th>최대 CRES [mΩ]</th><th>대표 패턴 (나타난 소켓 수)</th><th>판정</th></tr></thead>
+      <tbody>${lots.map((l) => {
+        const verdict = l.fpy >= 0.95 ? ['합격', 'ok'] : ['원인 분석 필요', 'bad'];
+        return `<tr><td><button type="button" class="btn ghost mono" data-lot="${esc(l.id)}">${esc(l.id)}</button></td><td>${esc(l.product)}</td><td>${pct(l.fpy)}</td><td>${f1(l.maxCres)}</td><td>${PATTERN_INFO[l.pattern].label}${l.patternCount ? ` (${l.patternCount}개)` : ''}</td><td class="${verdict[1]}">${verdict[0]}</td></tr>`;
+      }).join('')}</tbody>
+    </table></div>
+  </section>`;
+  // 단계 상태는 기준 LOT(lots[0])로 계산하므로, 상세 화면도 그 LOT으로 연다.
+  $main.querySelectorAll('[data-go]').forEach((b) => b.addEventListener('click', () => {
+    state.lot = lots[0].id;
+    state.socket = lots[0].worst;
+    state.upload = null;
+    setTab(b.dataset.go);
+  }));
+  $main.querySelectorAll('[data-lot]').forEach((b) => b.addEventListener('click', () => { state.lot = b.dataset.lot; state.socket = curLotWorst(); state.upload = null; setTab('pinmap'); }));
+}
+
+function kpi(label, value, sub, warn = false) {
+  return `<div class="kpi"><span class="muted">${label}</span><span class="v ${warn ? 'bad' : ''}">${value}</span><span class="muted">${sub}</span></div>`;
+}
+
+// ---------- A. 핀 맵 ----------
+function colorOf(v) {
+  const stops = [[37, 99, 235], [191, 219, 254], [254, 202, 202], [220, 38, 38]];
+  const t = Math.max(0, Math.min(0.9999, (v - COLOR_MIN) / (COLOR_MAX - COLOR_MIN))) * 3;
+  const i = Math.floor(t);
+  const f = t - i;
+  const a = stops[i];
+  const b = stops[i + 1];
+  return `rgb(${a.map((x, k) => Math.round(x + (b[k] - x) * f)).join(',')})`;
+}
+
+function renderPinmap() {
+  const lot = curLot();
+  const sock = lot.sockets[state.socket];
+  const source = state.upload ? state.upload.grid : sock.grid;
+  const title = state.upload ? `업로드 파일 ${esc(state.upload.name)}` : `소켓 S/N ${esc(sock.sn)}`;
+  const stat = summarize(source, SPEC);
+  const pat = state.upload ? classifyPattern(source) : sock.pattern;
+  const info = PATTERN_INFO[pat.pattern];
+  const R = source.length;
+  const C = source[0].length;
+  const top = state.view === 'top';
+  const corner = (r, c) => ballName(r, c);
+  const lt = top ? corner(0, 0) : corner(0, C - 1);
+  const rt = top ? corner(0, C - 1) : corner(0, 0);
+  const lb = top ? corner(R - 1, 0) : corner(R - 1, C - 1);
+  const rb = top ? corner(R - 1, C - 1) : corner(R - 1, 0);
+
+  const maxes = lot.sockets.map((s) => s.max);
+  const flags = checkRules(maxes, baseline);
+  const order = limitOrderWarning(baseline, SPEC);
+
+  $main.innerHTML = `
+  ${header('핀 맵 분석', `<div class="controls">
+      <label class="f">LOT <select id="lotSel">${lots.map((l) => `<option value="${esc(l.id)}" ${l.id === lot.id ? 'selected' : ''}>${esc(l.id)} · ${esc(l.product)}</option>`).join('')}</select></label>
+      <label class="f">소켓 <select id="sockSel" ${state.upload ? 'disabled' : ''}>${lot.sockets.map((s, i) => `<option value="${i}" ${i === state.socket ? 'selected' : ''}>S/N ${esc(s.sn)} · 최대 ${f1(s.max)} mΩ</option>`).join('')}</select></label>
+      <label class="btn" for="csv">CSV 불러오기</label><input id="csv" type="file" accept=".csv,text/csv" hidden>
+      ${state.upload ? '<button type="button" class="btn ghost" id="clearUp">합성 데이터로 돌아가기</button>' : '<a class="btn ghost" href="sample/pinmap_sample.csv" download>예시 CSV</a>'}
+    </div>`)}
+  ${state.upload && state.upload.errors.length ? `<ul class="errors">${state.upload.errors.slice(0, 8).map((e) => `<li>${esc(e)}</li>`).join('')}${state.upload.errors.length > 8 ? `<li>외 ${state.upload.errors.length - 8}건</li>` : ''}</ul>` : ''}
+  <div class="row">
+    <section class="card" aria-label="핀별 CRES 맵" style="flex:1 1 520px">
+      <div class="head"><h2>핀별 CRES 맵 · ${title}</h2><span class="muted">${R} × ${C} = ${int(R * C)}핀 · 4단자 측정 · 스트로크 0.30 mm · 25 ℃(합성 조건)</span></div>
+      <div class="head">
+        <div class="seg" role="group" aria-label="보기 방향">
+          <button type="button" data-view="top" aria-pressed="${top}">윗면 보기 (DUT 쪽)</button>
+          <button type="button" data-view="bottom" aria-pressed="${!top}">아랫면 보기 (로드보드 쪽)</button>
+        </div>
+        <span class="muted">${top ? '소켓 윗면을 내려다본 방향 · A1 = 왼쪽 위' : '아랫면에서 본 방향 · 좌우 반전, A1 = 오른쪽 위'} · 행 A→${esc(corner(R - 1, 0).replace(/\d+$/, ''))} (I·O·Q·S·X·Z 제외), 열 1→${C}</span>
+      </div>
+      <div class="map-wrap">
+        <div class="corners"><span>${top ? '▲ ' : ''}${lt}</span><span>${rt}${top ? '' : ' ▲'}</span></div>
+        <canvas class="map" id="map" role="img" aria-label="핀별 CRES 맵, ${info.label}, ${top ? '윗면' : '아랫면'} 보기"></canvas>
+        <div class="corners"><span>${lb}</span><span>${rb}</span></div>
+      </div>
+      <div class="legend"><span>${COLOR_MIN} mΩ</span><span class="ramp"></span><span>${COLOR_MAX} mΩ 이상</span>
+        <span><span class="swatch"></span> 굵은 테두리 = USL ${f1(SPEC.usl)} mΩ 초과 핀 (${stat.overUsl}핀)</span></div>
+    </section>
+    <section style="flex:1 1 320px;display:flex;flex-direction:column;gap:16px">
+      <div class="card">
+        <span class="muted">자동 패턴 판정</span>
+        <div class="head"><strong style="font-size:22px">${info.label}</strong>${pat.score ? `<span class="muted">점수 ${pat.score.toFixed(2)} (0~1)</span>` : ''}</div>
+        <p style="margin:0;font-size:13px;line-height:1.6">${info.why}${pat.pattern === 'edge' ? ` 바깥 줄 핀의 CRES 중앙값이 안쪽보다 ${f1(pat.edgeGapPct)}% 높습니다.` : ''}${pat.pattern === 'cluster' ? ` 가장 큰 덩어리는 ${pat.clusterSize}핀입니다.` : ''}</p>
+      </div>
+      ${info.causes.length ? `<div class="card"><h2>원인 후보 (순위)</h2>${info.causes.map((c, i) => `
+        <div class="cause"><span class="rank">${i + 1}</span><div><strong style="font-size:14px">${c.name}</strong><div class="muted">${c.where}</div><div class="muted" style="color:var(--blue)">먼저 볼 데이터: ${c.data}</div></div></div>`).join('')}
+        <button type="button" class="btn ghost" data-go="trace">이 LOT의 공정 조건 보기 →</button></div>` : ''}
+    </section>
+  </div>
+  <section class="card" aria-label="CRES 분포">
+    <div class="head"><h2>핀별 CRES 분포 [mΩ] · 규격 기준선</h2><span class="muted">${int(stat.n)}핀 · 평균 ${f1(stat.mean)} · 표준편차 ${f1(stat.sd)} · 최대 ${f1(stat.max)} mΩ · 내부 기준 초과 ${stat.overInternal}핀 · USL 초과 ${stat.overUsl}핀</span></div>
+    <div class="scroll"><div style="min-width:640px">${histogram(source)}</div></div>
+    <p class="muted" style="margin:0">한 소켓의 핀 분포는 위치 영향이 섞여 정규분포가 아니므로, 여기에는 규격선(내부 기준 ${f1(SPEC.internal)} · USL ${f1(SPEC.usl)} mΩ)만 긋습니다. 관리한계(UCL)는 아래 관리도에 표시합니다.</p>
+  </section>
+  <section class="card" aria-label="소켓별 최대 CRES 관리도">
+    <div class="head"><h2>I 관리도 · 소켓별 최대 CRES [mΩ] · LOT ${esc(lot.id)} (${lot.sockets.length}개)</h2>
+      <span class="muted">CL ${f1(baseline.cl)} · UCL ${f1(baseline.ucl)} · LCL ${f1(baseline.lcl)} mΩ — 안정 구간 소켓 ${baseline.n}개로 계산 (UCL = CL + 2.66 × MR̄, MR̄ ${baseline.mrBar.toFixed(2)} mΩ)</span></div>
+    ${order ? `<p class="errors" style="list-style:none;padding-left:14px">${esc(order)}</p>` : ''}
+    <div class="scroll"><div style="min-width:640px">${iChart(maxes, flags, lot.sockets)}</div></div>
+    <p class="muted" style="margin:0">빨간 점 = 관리한계 이탈 또는 6점 연속 상승·하강. 규격 안이어도 관리한계를 벗어나면 원인 조사 대상입니다. 이탈 소켓 ${flags.filter((f) => f.length).length}개 / ${maxes.length}개.</p>
+  </section>`;
+
+  drawMap(source);
+  $main.querySelector('#lotSel').addEventListener('change', (e) => { state.lot = e.target.value; state.socket = curLotWorst(); state.upload = null; render(); });
+  $main.querySelector('#sockSel').addEventListener('change', (e) => { state.socket = Number(e.target.value); render(); });
+  $main.querySelectorAll('[data-view]').forEach((b) => b.addEventListener('click', () => { state.view = b.dataset.view; render(); }));
+  $main.querySelectorAll('[data-go]').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.go)));
+  $main.querySelector('#csv').addEventListener('change', onCsv);
+  $main.querySelector('#clearUp')?.addEventListener('click', () => { state.upload = null; render(); });
+  $main.querySelectorAll('[data-sock]').forEach((el) => el.addEventListener('click', () => { state.socket = Number(el.dataset.sock); state.upload = null; render(); }));
+}
+
+function onCsv(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+  if (file.size > 5 * 1024 * 1024) { alertBox('파일이 5 MB를 넘습니다.'); return; }
+  const reader = new FileReader();
+  reader.onload = () => {
+    const res = parsePinCsv(reader.result);
+    if (!res.grid) { alertBox(res.errors.join(' ')); return; }
+    if (res.grid.length < 2 || res.grid[0].length < 2) { alertBox('2×2 이상의 핀 맵이 필요합니다.'); return; }
+    state.upload = { name: file.name, grid: res.grid, errors: res.errors };
+    render();
+  };
+  reader.onerror = () => alertBox('파일을 읽지 못했습니다.');
+  reader.readAsText(file);
+}
+
+function alertBox(msg) {
+  const box = document.createElement('ul');
+  box.className = 'errors';
+  box.setAttribute('role', 'alert');
+  const li = document.createElement('li');
+  li.textContent = msg;
+  box.append(li);
+  $main.querySelector('.head')?.after(box);
+}
+
+function drawMap(grid) {
+  const cv = document.getElementById('map');
+  const R = grid.length;
+  const C = grid[0].length;
+  const shown = toView(grid, state.view);
+  const cssW = Math.min(600, cv.parentElement.clientWidth || 600);
+  const cell = cssW / C;
+  const cssH = cell * R;
+  const dpr = window.devicePixelRatio || 1;
+  cv.width = Math.round(cssW * dpr);
+  cv.height = Math.round(cssH * dpr);
+  cv.style.aspectRatio = `${C} / ${R}`;
+  const g = cv.getContext('2d');
+  g.scale(dpr, dpr);
+  const gap = cell > 6 ? 1 : 0;
+  for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) {
+    const v = shown[r][c];
+    const x = c * cell;
+    const y = r * cell;
+    if (v === null) { g.fillStyle = '#e2e8f0'; g.fillRect(x + gap, y + gap, cell - 2 * gap, cell - 2 * gap); continue; }
+    g.fillStyle = colorOf(v);
+    g.fillRect(x + gap, y + gap, cell - 2 * gap, cell - 2 * gap);
+    if (v > SPEC.usl) { g.strokeStyle = '#450a0a'; g.lineWidth = Math.max(1, cell * 0.14); g.strokeRect(x + gap + g.lineWidth / 2, y + gap + g.lineWidth / 2, cell - 2 * gap - g.lineWidth, cell - 2 * gap - g.lineWidth); }
+  }
+  // A1 표시: 윗면 보기에서는 왼쪽 위, 아랫면 보기에서는 오른쪽 위
+  const ax = state.view === 'top' ? 0 : cssW;
+  g.fillStyle = '#0f172a';
+  g.beginPath();
+  g.moveTo(ax, 0);
+  g.lineTo(ax + (state.view === 'top' ? 1 : -1) * Math.max(8, cell * 1.2), 0);
+  g.lineTo(ax, Math.max(8, cell * 1.2));
+  g.fill();
+
+  const hover = (ev) => {
+    const rect = cv.getBoundingClientRect();
+    const c = Math.floor((ev.clientX - rect.left) / (rect.width / C));
+    const r = Math.floor((ev.clientY - rect.top) / (rect.height / R));
+    if (r < 0 || c < 0 || r >= R || c >= C) { $tip.hidden = true; return; }
+    const origC = state.view === 'top' ? c : C - 1 - c;
+    const v = grid[r][origC];
+    $tip.textContent = `${ballName(r, origC)} · ${v === null ? '측정값 없음' : `${f1(v)} mΩ`}${v !== null && v > SPEC.usl ? ' (USL 초과)' : v !== null && v > SPEC.internal ? ' (내부 기준 초과)' : ''}`;
+    $tip.hidden = false;
+    $tip.style.left = `${Math.min(ev.clientX + 12, window.innerWidth - 220)}px`;
+    $tip.style.top = `${ev.clientY + 12}px`;
+  };
+  cv.addEventListener('pointermove', hover);
+  cv.addEventListener('pointerdown', hover);
+  cv.addEventListener('pointerleave', () => { $tip.hidden = true; });
+}
+
+function histogram(grid) {
+  const v = grid.flat().filter((x) => x !== null);
+  const lo = Math.min(COLOR_MIN, Math.floor(Math.min(...v)));
+  const hi = Math.max(COLOR_MAX, Math.ceil(Math.max(...v)));
+  const nb = 40;
+  const w = (hi - lo) / nb;
+  const counts = new Array(nb).fill(0);
+  for (const x of v) counts[Math.min(nb - 1, Math.floor((x - lo) / w))]++;
+  const peak = Math.max(...counts);
+  const W = 900;
+  const H = 214;
+  const L = 44;
+  const B = 170;
+  const X = (x) => L + ((x - lo) / (hi - lo)) * (W - L - 10);
+  const bars = counts.map((n, i) => {
+    const from = lo + i * w;
+    const h = (n / peak) * 140;
+    const fill = from >= SPEC.usl ? '#dc2626' : from + w > SPEC.internal ? '#f59e0b' : '#93c5fd';
+    return `<rect x="${X(from) + 1}" y="${B - h}" width="${Math.max(1, X(from + w) - X(from) - 2)}" height="${h}" fill="${fill}"><title>${f1(from)}~${f1(from + w)} mΩ: ${n}핀</title></rect>`;
+  }).join('');
+  // 눈금 간격은 범위에 맞춰 1·2·5×10ⁿ 중에서 골라 눈금 수를 10개 안팎으로 묶는다.
+  const raw = (hi - lo) / 8;
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 5, 10].map((k) => k * mag).find((k) => k >= raw);
+  const ticks = [];
+  for (let t = Math.ceil(lo / step) * step; t <= hi && ticks.length < 20; t += step) ticks.push(`<text x="${X(t)}" y="${B + 18}" font-size="12" text-anchor="middle" fill="#475569">${t}</text>`);
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="핀별 CRES 히스토그램과 규격선" style="width:100%;height:auto">
+    <line x1="${L}" x2="${W - 10}" y1="${B}" y2="${B}" stroke="#cbd5e1"/>${bars}${ticks.join('')}
+    <text x="${L - 6}" y="${B - 140}" font-size="11" text-anchor="end" fill="#475569">${peak}핀</text>
+    <line x1="${X(SPEC.internal)}" x2="${X(SPEC.internal)}" y1="14" y2="${B}" stroke="#b45309" stroke-width="2" stroke-dasharray="6 4"/>
+    <text x="${X(SPEC.internal) - 6}" y="26" font-size="12" font-weight="600" text-anchor="end" fill="#b45309">내부 기준 ${f1(SPEC.internal)}</text>
+    <line x1="${X(SPEC.usl)}" x2="${X(SPEC.usl)}" y1="14" y2="${B}" stroke="#dc2626" stroke-width="2"/>
+    <text x="${X(SPEC.usl) + 6}" y="26" font-size="12" font-weight="600" fill="#b91c1c">USL ${f1(SPEC.usl)} (고객 규격)</text>
+    <text x="${(L + W) / 2}" y="${H - 4}" font-size="12" text-anchor="middle" fill="#475569">CRES [mΩ]</text>
+  </svg>`;
+}
+
+function iChart(series, flags, sockets) {
+  const W = 900;
+  const H = 250;
+  const L = 44;
+  const R = 110;
+  const lo = Math.min(baseline.lcl, ...series) - 2;
+  const hi = Math.max(SPEC.usl, ...series) + 2;
+  const Y = (v) => 16 + (1 - (v - lo) / (hi - lo)) * 196;
+  const X = (i) => L + (i / Math.max(1, series.length - 1)) * (W - L - R);
+  const defs = [
+    { v: SPEC.usl, color: '#b91c1c', dash: '', label: `USL ${f1(SPEC.usl)}` },
+    { v: SPEC.internal, color: '#b45309', dash: '6 4', label: `내부 기준 ${f1(SPEC.internal)}` },
+    { v: baseline.ucl, color: '#1d4ed8', dash: '3 3', label: `UCL ${f1(baseline.ucl)}` },
+    { v: baseline.cl, color: '#64748b', dash: '', label: `CL ${f1(baseline.cl)}` },
+    { v: baseline.lcl, color: '#1d4ed8', dash: '3 3', label: `LCL ${f1(baseline.lcl)}` },
+  ].sort((a, b) => b.v - a.v);
+  // 선이 가까우면 라벨만 아래로 밀어 겹치지 않게 한다(선 위치는 그대로).
+  let lastY = -Infinity;
+  const lines = defs.map((d) => {
+    const y = Y(d.v);
+    const ly = Math.max(y + 4, lastY + 15);
+    lastY = ly;
+    return `<line x1="${L}" x2="${W - R}" y1="${y}" y2="${y}" stroke="${d.color}" stroke-width="1.5" ${d.dash ? `stroke-dasharray="${d.dash}"` : ''}/><text x="${W - R + 6}" y="${ly}" font-size="12" fill="${d.color}">${d.label}</text>`;
+  }).join('');
+  const poly = series.map((v, i) => `${X(i)},${Y(v)}`).join(' ');
+  const dots = series.map((v, i) => {
+    const out = flags[i].length > 0;
+    return `<circle cx="${X(i)}" cy="${Y(v)}" r="${out ? 5 : 3.5}" fill="${out ? '#dc2626' : '#334155'}" data-sock="${i}" style="cursor:pointer"><title>S/N ${sockets[i].sn} · ${f1(v)} mΩ${out ? ` · ${flags[i].join(', ')}` : ''}</title></circle>`;
+  }).join('');
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="소켓별 최대 CRES 관리도" style="width:100%;height:auto">${lines}
+    <polyline points="${poly}" fill="none" stroke="#64748b" stroke-width="1.5"/>${dots}
+    <text x="${L}" y="${H - 6}" font-size="12" fill="#475569">S/N ${sockets[0].sn}</text>
+    <text x="${W - R}" y="${H - 6}" font-size="12" text-anchor="end" fill="#475569">S/N ${sockets.at(-1).sn}</text></svg>`;
+}
+
+// ---------- B. LOT 추적 ----------
+function renderTrace() {
+  const lot = curLot();
+  const t = TRACE[lot.id];
+  const pick = `<div class="controls"><label class="f">LOT <select id="lotSel">${lots.map((l) => `<option value="${esc(l.id)}" ${l.id === lot.id ? 'selected' : ''}>${esc(l.id)}</option>`).join('')}</select></label></div>`;
+  if (!t) {
+    $main.innerHTML = `${header(`LOT 추적 · ${esc(lot.id)}`, pick)}<section class="card"><p style="margin:0">이 LOT에는 합성 공정 이력이 없습니다. 데모 이력은 ${esc(lots[0].id)}에만 넣어 두었습니다.</p></section>`;
+  } else {
+    const rows = traceResults(lot.id);
+    const fails = rows.filter((r) => !r.res.ok);
+    const heat = rows.find((r) => r.rule.type === 'range');
+    $main.innerHTML = `
+    ${header(`LOT 추적 · ${esc(lot.id)}`, `<span class="muted">${esc(lot.product)} · 소켓 ${lot.sockets.length}개 · 1차 합격률 ${pct(lot.fpy)}</span>${pick}`)}
+    <section class="card" aria-label="이력 연결"><h2>이력 연결 · 소재 로트에서 소켓 LOT까지</h2>
+      <div class="chain">${t.chain.map((c, i) => `${i ? '<span aria-hidden="true" style="color:#94a3b8">→</span>' : ''}<div class="node ${c.warn ? 'warn' : ''} ${i === t.chain.length - 1 ? 'last' : ''}"><span class="muted">${c.kind}</span><strong class="mono">${c.id}</strong><span class="muted">${c.note}</span></div>`).join('')}</div>
+    </section>
+    <section class="card" aria-label="단계별 조건">
+      <div class="head"><h2>단계별 조건 · 설정값과 실측값</h2><span class="muted">허용폭은 가정값 · 이탈 ${fails.length}건 / ${rows.length}건</span></div>
+      <div class="scroll"><table>
+        <thead><tr><th>단계</th><th>시각</th><th>관리 항목</th><th>단위</th><th>기준</th><th>실측</th><th>판정</th></tr></thead>
+        <tbody>${rows.map((r) => `<tr class="${r.res.ok ? '' : 'warn'}"><td><strong>${r.step}</strong></td><td class="mono">${r.time}</td><td>${r.item}</td><td>${r.unit}</td><td>${r.res.criterion}</td><td><strong>${r.res.shown}</strong></td><td class="${r.res.ok ? 'ok' : 'bad'}">${r.res.ok ? '정상' : '실측 이탈'}</td></tr>`).join('')}</tbody>
+      </table></div>
+    </section>
+    <div class="row">
+      <section class="card"><h2>⑥ 히터판 9점 온도 [℃]</h2>
+        <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;max-width:300px">${heat.actual.map((v) => `<div style="padding:12px 0;text-align:center;border-radius:8px;font-weight:600;background:${v < heat.target - 1.5 ? '#ffedd5' : '#eff6ff'};color:${v < heat.target - 1.5 ? '#c2410c' : '#1e3a8a'}">${v.toFixed(1)}</div>`).join('')}</div>
+        <span class="muted">설정 ${heat.target} ℃ · 9점 평균 ${f1(heat.res.mean)} ℃ · 최대−최소 ${f1(heat.res.range)} ℃ · 주황 = 설정보다 1.5 ℃ 이상 낮은 점</span>
+      </section>
+      <section class="card"><h2>핀 맵과 함께 보기</h2>
+        <p style="margin:0;font-size:13px;line-height:1.7">이 LOT의 대표 패턴은 <strong>${PATTERN_INFO[lot.pattern].label}</strong>입니다. 고객 쪽 휨 확인과 별개로, 실측 이탈 항목(${fails.map((f) => esc(f.item)).join(', ') || '없음'})도 원인 후보에 남겨 둡니다.</p>
+        <button type="button" class="btn ghost" data-go="pinmap">핀 맵으로 →</button>
+      </section>
+    </div>`;
+  }
+  $main.querySelector('#lotSel').addEventListener('change', (e) => { state.lot = e.target.value; state.socket = curLotWorst(); state.upload = null; render(); });
+  $main.querySelectorAll('[data-go]').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.go)));
+}
+
+// ---------- C. CAPA ----------
+function renderCapa() {
+  const errs = state.steps.flatMap(validateStep);
+  if (!(state.hours > 0)) errs.push('월 가동 시간[h/월]은 0보다 커야 합니다.');
+  if (!(state.demand >= 0)) errs.push('월 수요[개/월]는 0 이상이어야 합니다.');
+  let body = '';
+  if (errs.length) {
+    body = `<ul class="errors" role="alert">${errs.map((e) => `<li>${esc(e)}</li>`).join('')}</ul>`;
+  } else {
+    const res = lineCapacity(state.steps, state.hours, state.demand);
+    const bnName = res.bottleneck;
+    const bnStep = state.steps.find((s) => s.name === bnName);
+    const sA = scenario(state.steps, state.hours, state.demand, bnName, { reworkRate: Math.max(0, bnStep.reworkRate - 0.028) });
+    const sB = scenario(state.steps, state.hours, state.demand, bnName, { machines: bnStep.machines + 1 });
+    const card = (name, desc, r, delta, dp) => `<div><strong>${name}</strong><span class="muted">${desc}</span><span style="font-size:22px;font-weight:700">${int(r.capacity)} 개/월</span>${delta === null ? '<span class="muted">기준</span>' : `<span class="ok">${delta >= 0 ? '+' : ''}${int(delta)} 개/월 (${dp === null ? '기준 0 · 증감률 계산 불가' : `${dp.toFixed(1)}%`})</span>`}<span class="muted">병목: ${esc(r.bottleneck)}</span></div>`;
+    body = `
+    <section class="card" aria-label="결과">
+      <div class="head"><h2>단계별 부하율</h2><span class="muted">부하율[%] = 월 수요[개/월] ÷ 월 처리능력[개/월] · 95% 이상 주황</span></div>
+      <div class="scroll"><table><thead><tr><th>단계</th><th>월 처리능력 [개/월]</th><th style="min-width:260px">부하율 [%]</th></tr></thead><tbody>
+      ${res.rows.map((r) => { const hot = r.load >= 0.95; return `<tr class="${hot ? 'warn' : ''}"><td><strong>${esc(r.name)}</strong></td><td>${int(r.capacity)}</td><td><div style="display:flex;align-items:center;gap:8px"><div class="bar"><div style="width:${Math.min(100, r.load * 100)}%;background:${hot ? '#c2410c' : '#1d4ed8'}"></div></div><span class="${hot ? 'bad' : ''}" style="flex:0 0 60px">${pct(r.load)}</span></div></td></tr>`; }).join('')}
+      </tbody></table></div>
+      <div style="font-size:13px">현재 병목: <strong class="bad">${esc(bnName)}</strong> · 라인 월 CAPA ${int(res.capacity)} 개/월 (가장 작은 단계 처리능력) · 수요 대비 부족 ${int(res.shortfall)} 개/월</div>
+    </section>
+    <section class="card" aria-label="시나리오 비교"><h2>시나리오 비교 · 병목 단계 한 곳만 바꿀 때</h2>
+      <div class="scen">
+        ${card('기준', '현재 입력값', res, null, 0)}
+        ${card(`A. 재작업률 ${pct(bnStep.reworkRate)} → ${pct(Math.max(0, bnStep.reworkRate - 0.028))}`, '원인 분석으로 재작업을 2.8%p 줄인 경우', sA.next, sA.delta, sA.deltaPct)}
+        ${card(`B. 설비 ${bnStep.machines}대 → ${bnStep.machines + 1}대`, '병목 단계에 설비 1대 추가', sB.next, sB.delta, sB.deltaPct)}
+      </div>
+      <p class="muted" style="margin:0">설비를 늘려 병목이 다른 단계로 넘어가면, 그 단계의 부하율이 다음 투자 판단 기준이 됩니다.</p>
+    </section>`;
+  }
+  $main.innerHTML = `
+  ${header('CAPA 시뮬레이터 · what-if')}
+  <section class="card" aria-label="입력">
+    <div class="head"><h2>입력값</h2><span class="muted">모든 값은 사용자가 넣는 가정값입니다. 실제 라인 값이 아닙니다.</span></div>
+    <p class="muted mono" style="margin:0">월 처리능력[개/월] = 설비 대수[대] × 월 가동 시간[h/월] × 60[min/h] × 가동률[%] ÷ ( 사이클타임[min/개·대] × (1 + 재작업률[%]) )</p>
+    <div class="head">
+      <label class="f">월 가동 시간 [h/월] <input type="number" id="hours" class="cap-in" min="1" step="1" value="${state.hours}"></label>
+      <label class="f">월 수요 [개/월] <input type="number" id="demand" class="cap-in" min="0" step="100" value="${state.demand}"></label>
+      <button type="button" class="btn ghost" id="reset">기본값으로</button>
+    </div>
+    <div class="scroll"><table><thead><tr><th>단계</th><th>사이클타임 [min/개·대]</th><th>설비 대수 [대]</th><th>가동률 [%]</th><th>재작업률 [%]</th></tr></thead><tbody>
+    ${state.steps.map((s, i) => `<tr><td><strong>${esc(s.name)}</strong></td>
+      <td><input type="number" class="cap-in" data-i="${i}" data-k="ctMin" min="0.1" step="0.1" value="${s.ctMin}" aria-label="${esc(s.name)} 사이클타임 [min/개·대]"></td>
+      <td><input type="number" class="cap-in" data-i="${i}" data-k="machines" min="0" step="1" value="${s.machines}" aria-label="${esc(s.name)} 설비 대수 [대]"></td>
+      <td><input type="number" class="cap-in" data-i="${i}" data-k="availability" min="1" max="100" step="0.5" value="${+(s.availability * 100).toFixed(2)}" aria-label="${esc(s.name)} 가동률 [%]"></td>
+      <td><input type="number" class="cap-in" data-i="${i}" data-k="reworkRate" min="0" max="99" step="0.1" value="${+(s.reworkRate * 100).toFixed(2)}" aria-label="${esc(s.name)} 재작업률 [%]"></td></tr>`).join('')}
+    </tbody></table></div>
+    <span class="muted">가동률 = 실가동 시간 ÷ 계획 가동 시간 · 재작업률 = 재작업 수 ÷ 투입 수 · 입력을 바꾸면 바로 다시 계산합니다.</span>
+  </section>
+  ${body}`;
+  $main.querySelectorAll('input[data-k]').forEach((el) => el.addEventListener('change', () => {
+    const s = state.steps[Number(el.dataset.i)];
+    const v = Number(el.value);
+    const k = el.dataset.k;
+    s[k] = k === 'availability' || k === 'reworkRate' ? v / 100 : v;
+    render();
+  }));
+  $main.querySelector('#hours').addEventListener('change', (e) => { state.hours = Number(e.target.value); render(); });
+  $main.querySelector('#demand').addEventListener('change', (e) => { state.demand = Number(e.target.value); render(); });
+  $main.querySelector('#reset').addEventListener('click', () => { state.steps = DEFAULT_STEPS.map((s) => ({ ...s })); state.hours = DEFAULT_HOURS; state.demand = DEFAULT_DEMAND; render(); });
+}
+
+function render() {
+  $tip.hidden = true;
+  ({ overview: renderOverview, pinmap: renderPinmap, trace: renderTrace, capa: renderCapa })[state.tab]();
+}
+
+let resizeTimer;
+window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (state.tab === 'pinmap') render(); }, 150); });
+render();

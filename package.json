@@ -1,0 +1,10 @@
+{
+  "name": "semiconductor-test-socket",
+  "private": true,
+  "type": "module",
+  "description": "Rubber test socket process data viewer (static web app, synthetic data)",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "engines": { "node": ">=20" }
+}
