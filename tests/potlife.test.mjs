@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { potLifeAt, consumedFraction, settlingMmPerH, remixIntervalH, usableLifeH, evaluateBatch, fifoOrder, batchLoss, recommendedBatchKg, DEFAULT_RULES, DEFAULT_SETTLE, DEFAULT_PLAN } from '../src/potlife.js';
-import { MIX_BATCHES } from '../src/data.js';
+import { MIX_BATCHES, NOW } from '../src/data.js';
+import { segmentsFromEvents, mixState } from '../src/genealogy.js';
 
 const close = (a, b, tol = 1e-9) => assert.ok(Math.abs(a - b) <= tol, `${a} ≠ ${b}`);
 
@@ -133,6 +134,7 @@ test('배합량 Loss 입력 검증', () => {
 
 test('합성 배합 LOT: 판정 4종이 모두 나타난다', () => {
   const rules = { ...DEFAULT_RULES, remixEveryH: remixIntervalH(settlingMmPerH(DEFAULT_SETTLE), DEFAULT_SETTLE.allowMm) };
-  const got = new Set(MIX_BATCHES.map((b) => evaluateBatch(b, rules).status));
+  const active = MIX_BATCHES.filter((b) => b.events.at(-1).type !== '사용 완료');
+  const got = new Set(active.map((b) => evaluateBatch({ segments: segmentsFromEvents(b.events, NOW), ...mixState(b.events, NOW), viscosityPaS: b.viscosityPaS }, rules).status));
   assert.deepEqual([...got].sort(), ['discard', 'ok', 'remix', 'soon']);
 });

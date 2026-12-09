@@ -2,7 +2,8 @@
 import { ballName, toView, parsePinCsv, summarize, classifyPattern, PATTERN_INFO } from './pinmap.js';
 import { imrLimits, checkRules, limitOrderWarning } from './spc.js';
 import { lineCapacity, scenario, validateStep, DEFAULT_STEPS, DEFAULT_HOURS, DEFAULT_DEMAND } from './capa.js';
-import { SPEC, LOT_DEFS, TRACE, MIX_BATCHES, generateLot, baselineSocketMax } from './data.js';
+import { SPEC, LOT_DEFS, TRACE, MIX_BATCHES, MATERIAL_LOTS, RECIPES, NOW, generateLot, baselineSocketMax } from './data.js';
+import { segmentsFromEvents, mixState, recipeTargets, inputCheck, traceSocketLot, batchForSocket, forwardTrace, commonality, inventory, hoursBetween } from './genealogy.js';
 import { potLifeAt, settlingMmPerH, remixIntervalH, usableLifeH, evaluateBatch, fifoOrder, batchLoss, recommendedBatchKg, STATUS_INFO, DEFAULT_RULES, DEFAULT_SETTLE, DEFAULT_PLAN } from './potlife.js';
 import { evaluate } from './trace.js';
 
@@ -45,6 +46,12 @@ const state = {
   rules: { ...DEFAULT_RULES },
   settle: { ...DEFAULT_SETTLE },
   plan: { ...DEFAULT_PLAN },
+  mixLot: null, // 역추적할 소켓 LOT (null = 첫 LOT)
+  mixSn: null, // 소켓 순번 (null = LOT 전체)
+  mixBatch: null, // 자세히 볼 배합 배치
+  fwdLot: null, // 정방향 추적할 소재 로트 (null = 의심 로트)
+  leadDays: { A: 14, B: 14, P: 21 },
+  safetyDays: 7,
 };
 
 function curLot() { return lots.find((l) => l.id === state.lot); }
@@ -200,7 +207,7 @@ function renderPinmap() {
       </div>
       ${info.causes.length ? `<div class="card"><h2>원인 후보 (순위)</h2>${info.causes.map((c, i) => `
         <div class="cause"><span class="rank">${i + 1}</span><div><strong style="font-size:14px">${c.name}</strong><div class="muted">${c.where}</div><div class="muted" style="color:var(--blue)">먼저 볼 데이터: ${c.data}</div></div></div>`).join('')}
-        <button type="button" class="btn ghost" data-go="trace">이 LOT의 공정 조건 보기 →</button></div>` : ''}
+        <div class="controls" style="margin-left:0"><button type="button" class="btn ghost" data-go="trace">이 LOT의 공정 조건 보기 →</button>${state.upload ? '' : '<button type="button" class="btn ghost" id="goMix">이 소켓의 배합 이력 →</button>'}</div></div>` : ''}
     </section>
   </div>
   <section class="card" aria-label="CRES 분포">
@@ -222,6 +229,7 @@ function renderPinmap() {
   $main.querySelectorAll('[data-view]').forEach((b) => b.addEventListener('click', () => { state.view = b.dataset.view; render(); }));
   $main.querySelectorAll('[data-go]').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.go)));
   $main.querySelector('#csv').addEventListener('change', onCsv);
+  $main.querySelector('#goMix')?.addEventListener('click', () => { state.mixLot = lot.id; state.mixSn = state.socket; state.mixBatch = null; setTab('mix'); });
   $main.querySelector('#clearUp')?.addEventListener('click', () => { state.upload = null; render(); });
   $main.querySelectorAll('[data-sock]').forEach((el) => el.addEventListener('click', () => { state.socket = Number(el.dataset.sock); state.upload = null; render(); }));
 }
@@ -544,46 +552,188 @@ function lossChart(base, recKg) {
   </svg>`;
 }
 
+const KIND_NAME = { A: 'LSR A제', B: 'LSR B제', P: '도전 입자' };
+const matOf = (id) => MATERIAL_LOTS.find((m) => m.lot === id);
+const batchById = (id) => MIX_BATCHES.find((b) => b.id === id);
+const isDone = (b) => b.events.at(-1).type === '사용 완료';
+const snOf = (lot, i) => lot.sockets[i]?.sn ?? `#${i + 1}`;
+const factorsOf = (b) => ({ '배합 배치': b.id, 'LSR A제 로트': b.inputs.A.lot, 'LSR B제 로트': b.inputs.B.lot, '도전 입자 로트': b.inputs.P.lot, '레시피': b.recipe });
+
+function batchStatus(b, rules) {
+  const end = isDone(b) ? b.events.at(-1).at : NOW;
+  const segments = segmentsFromEvents(b.events, end);
+  const ms = mixState(b.events, end);
+  return evaluateBatch({ segments, ...ms, viscosityPaS: b.viscosityPaS }, rules);
+}
+
+function batchTimeline(b) {
+  const rows = ['A', 'B', 'P'].flatMap((k) => {
+    const m = matOf(b.inputs[k].lot);
+    return [{ at: m.receivedAt, who: `${KIND_NAME[k]} ${m.lot}`, what: `입고 ${m.receivedKg} kg`, temp: m.storage }]
+      .concat(m.openedAt ? [{ at: m.openedAt, who: `${KIND_NAME[k]} ${m.lot}`, what: '개봉', temp: m.storage }] : []);
+  });
+  b.events.forEach((e, i) => rows.push({ at: e.at, who: `배합 ${b.id}`, what: e.type, temp: `${e.tempC} ℃`, dur: i + 1 < b.events.length ? hoursBetween(e.at, b.events[i + 1].at) : (isDone(b) ? null : hoursBetween(e.at, NOW)), batch: true }));
+  // 같은 로트의 입고·개봉이 A·B에서 겹치면 한 번만 보인다.
+  const seen = new Set();
+  return rows.filter((r) => { const k = `${r.at}|${r.who}|${r.what}`; if (seen.has(k)) return false; seen.add(k); return true; })
+    .sort((x, y) => x.at.localeCompare(y.at));
+}
+
 function renderMix() {
   const errs = [];
-  let settle = null; let remixH = null; let rows = []; let plan = null; let cur = null; let rec = null; let recKg = null; let workLife = null; let life = null;
+  let settle = null; let remixH = null; let plan = null; let cur = null; let rec = null; let recKg = null; let workLife = null; let life = null; let rules = null;
   try {
     settle = settlingMmPerH(state.settle);
     remixH = remixIntervalH(settle, state.settle.allowMm);
-    const rules = { ...state.rules, remixEveryH: remixH };
-    rows = fifoOrder(MIX_BATCHES.map((b) => ({ ...b, res: evaluateBatch(b, rules) })));
+    const r = { ...state.rules, remixEveryH: remixH };
     workLife = potLifeAt(state.plan.workTempC, state.rules.base25H, state.rules.q10);
     plan = { ...state.plan, potLifeH: workLife, remixEveryH: remixH, maxRemix: state.rules.maxRemix };
     life = usableLifeH(workLife, remixH, state.rules.maxRemix);
     recKg = recommendedBatchKg(plan.useKgPerH, life.hours);
     cur = batchLoss(plan);
     rec = batchLoss({ ...plan, batchKg: recKg });
+    // 보관 중 배치 판정까지 통과한 기준만 화면에 쓴다(잘못된 입력이 렌더링을 중단시키지 않도록).
+    MIX_BATCHES.forEach((b) => batchStatus(b, r));
+    rules = r;
   } catch (e) { errs.push(e.message); }
 
-  const count = (st) => rows.filter((r) => r.res.status === st).length;
+  // ---- 1. 역추적 ----
+  const lot = lots.find((l) => l.id === (state.mixLot || lots[0].id)) || lots[0];
+  const tr = traceSocketLot(lot.id, MIX_BATCHES, lot.sockets.length);
+  const snBatch = state.mixSn !== null ? batchForSocket(lot.id, state.mixSn, MIX_BATCHES) : null;
+  const selId = state.mixBatch && batchById(state.mixBatch) ? state.mixBatch : (snBatch ? snBatch.id : tr.ranges[0]?.batchId);
+  const sel = selId ? batchById(selId) : null;
+  const ngIn = (from, to) => lot.sockets.slice(from, to + 1).filter((x) => x.max > SPEC.usl).length;
+
+  // ---- 2. 커머널리티 ----
+  const socks = lots.flatMap((l) => l.sockets.map((x, i) => { const b = batchForSocket(l.id, i, MIX_BATCHES); return { ng: x.max > SPEC.usl, factors: b ? factorsOf(b) : null }; }));
+  const com = commonality(socks);
+  const suspectMat = com.rows.filter((r) => r.suspect && r.factor.endsWith('로트')).map((r) => r.value);
+
+  // ---- 3. 정방향 ----
+  const fwdId = state.fwdLot || suspectMat[0] || MATERIAL_LOTS[0].lot;
+  const fwd = forwardTrace(fwdId, MIX_BATCHES);
+
+  // ---- 4. 재고 ----
+  let inv = [];
+  try { inv = inventory(MATERIAL_LOTS, MIX_BATCHES, { now: NOW, leadDays: state.leadDays, safetyDays: state.safetyDays, holdLots: suspectMat }); } catch (e) { errs.push(e.message); }
+
+  const selDetail = sel ? (() => {
+    const recipe = RECIPES[sel.recipe];
+    const checks = inputCheck(sel.inputs, recipeTargets(sel.batchKg, recipe), recipe.tolPct);
+    const st = rules ? batchStatus(sel, rules) : null;
+    const tl = batchTimeline(sel);
+    return `
+    <div class="card" id="batchDetail" style="border-color:#bfdbfe">
+      <div class="head"><h2>배합 배치 ${esc(sel.id)}</h2><span class="muted">레시피 ${esc(sel.recipe)} · ${esc(recipe.name)} · 배합량 ${sel.batchKg} kg · 배합 ${esc(sel.mixedAt)} · 사용 전 점도 ${sel.viscosityPaS} Pa·s${st ? ` · 사용 기한 소모 ${(st.used * 100).toFixed(0)}%${isDone(sel) ? '(사용 완료 시점)' : ''}` : ''}</span></div>
+      <div class="chain">${['A', 'B', 'P'].map((k) => { const m = matOf(sel.inputs[k].lot); const sus = suspectMat.includes(m.lot); return `<div class="node ${sus ? 'warn' : ''}"><span class="muted">${KIND_NAME[k]}</span><strong class="mono">${esc(m.lot)}</strong><span class="muted">입고 ${esc(m.receivedAt.slice(0, 10))} · ${esc(m.storage)}</span><span class="muted">CoA ${esc(m.coa)}</span>${sus ? '<span class="bad" style="font-size:12px">커머널리티 의심 로트</span>' : ''}</div>`; }).join('')}
+        <span aria-hidden="true" style="color:#94a3b8">→</span>
+        <div class="node"><span class="muted">배합 배치</span><strong class="mono">${esc(sel.id)}</strong><span class="muted">${esc(sel.mixedAt)}</span></div>
+        <span aria-hidden="true" style="color:#94a3b8">→</span>
+        <div class="node last"><span class="muted">사용한 소켓</span>${sel.usage.length ? sel.usage.map((u) => { const L = lots.find((l) => l.id === u.socketLot); return `<strong class="mono">${esc(u.socketLot)}</strong><span class="muted">S/N ${esc(snOf(L, u.from))} ~ ${esc(snOf(L, u.to))} (${u.to - u.from + 1}개)</span>`; }).join('') : '<span class="muted">아직 없음(보관·사용 중)</span>'}</div>
+      </div>
+      <div class="row">
+        <div><h2 style="font-size:14px;margin-bottom:6px">투입량 · 레시피 대비</h2><div class="scroll"><table>
+          <thead><tr><th>소재</th><th>로트</th><th>목표 [kg]</th><th>실투입 [kg]</th><th>편차 [%]</th><th>판정 (±${recipe.tolPct}%)</th></tr></thead>
+          <tbody>${checks.map((c) => `<tr class="${c.ok ? '' : 'warn'}"><td>${KIND_NAME[c.kind]}</td><td class="mono">${esc(c.lot)}</td><td>${c.target.toFixed(3)}</td><td>${c.actual.toFixed(3)}</td><td>${c.devPct >= 0 ? '+' : ''}${c.devPct.toFixed(1)}</td><td class="${c.ok ? 'ok' : 'bad'}">${c.ok ? '정상' : '편차 초과'}</td></tr>`).join('')}</tbody>
+        </table></div>
+        <p class="muted" style="margin:6px 0 0">목표 = 배합량 × 질량비. 입자 질량비 w = φ·ρp ÷ (φ·ρp + (1 − φ)·ρf) = ${(recipeTargets(sel.batchKg, recipe).massFrac * 100).toFixed(1)}% (φ ${recipe.volFrac * 100}%, ρp ${recipe.particleDensity}, ρf ${recipe.fluidDensity} g/cm³), LSR A:B = 1:1</p></div>
+        <div><h2 style="font-size:14px;margin-bottom:6px">타임라인 · 입고부터 사용까지</h2><div class="scroll"><table>
+          <thead><tr><th>시각</th><th>대상</th><th>이벤트</th><th>보관 조건</th><th>다음 단계까지 [h]</th></tr></thead>
+          <tbody>${tl.map((r) => `<tr><td class="mono" style="white-space:nowrap">${esc(r.at)}</td><td class="${r.batch ? '' : 'muted'}">${esc(r.who)}</td><td><strong>${esc(r.what)}</strong></td><td>${esc(r.temp)}</td><td>${r.dur === undefined ? '' : r.dur === null ? '–' : `${f1(r.dur)}${isDone(sel) || r !== tl.at(-1) ? '' : ' (현재)'}`}</td></tr>`).join('')}</tbody>
+        </table></div></div>
+      </div>
+    </div>`;
+  })() : '';
+
+  const section1 = `
+  <section class="card" aria-label="역추적">
+    <div class="head"><h2>① 역추적 · 소켓 → 배합액 → 소재 로트</h2><span class="muted">소켓 순번별로 어떤 배합 배치가 들어갔는지 · 행을 누르면 아래에 상세</span>
+      <div class="controls">
+        <label class="f">소켓 LOT <select id="mixLotSel">${lots.map((l) => `<option value="${esc(l.id)}" ${l.id === lot.id ? 'selected' : ''}>${esc(l.id)} · ${esc(l.product)} · 1차 합격률 ${pct(l.fpy)}</option>`).join('')}</select></label>
+        <label class="f">S/N <select id="mixSnSel"><option value="">전체</option>${lot.sockets.map((x, i) => `<option value="${i}" ${state.mixSn === i ? 'selected' : ''}>${esc(x.sn)}${x.max > SPEC.usl ? ' · NG' : ''}</option>`).join('')}</select></label>
+      </div></div>
+    ${tr.missing.length ? `<p class="errors" style="list-style:none;padding-left:14px">배합 기록이 없는 소켓 ${tr.missing.length}개: ${tr.missing.map((i) => esc(snOf(lot, i))).join(', ')}</p>` : ''}
+    ${tr.duplicated.length ? `<p class="errors" style="list-style:none;padding-left:14px">배합 배치가 둘 이상 연결된 소켓 ${tr.duplicated.length}개 — 기록 확인 필요</p>` : ''}
+    ${state.mixSn !== null ? `<p style="margin:0;font-size:13px">S/N <strong class="mono">${esc(snOf(lot, state.mixSn))}</strong> → 배합 배치 <strong class="mono">${snBatch ? esc(snBatch.id) : '추적 불가'}</strong>${lot.sockets[state.mixSn].max > SPEC.usl ? ` · <span class="bad">NG (최대 CRES ${f1(lot.sockets[state.mixSn].max)} mΩ)</span>` : ''}</p>` : ''}
+    <div class="scroll"><table>
+      <thead><tr><th>S/N 범위</th><th>소켓 [개]</th><th>NG 소켓 [개]</th><th>배합 배치</th><th>레시피</th><th>LSR A제</th><th>LSR B제</th><th>도전 입자</th><th></th></tr></thead>
+      <tbody>${tr.ranges.map((r) => { const b = batchById(r.batchId); const ng = ngIn(r.from, r.to); const on = r.batchId === selId; return `<tr class="${ng ? 'warn' : ''}" ${on ? 'style="outline:2px solid #93c5fd"' : ''}>
+        <td class="mono" style="white-space:nowrap">${esc(snOf(lot, r.from))} ~ ${esc(snOf(lot, r.to))}</td><td>${r.to - r.from + 1}</td><td class="${ng ? 'bad' : ''}">${ng}</td>
+        <td class="mono"><strong>${esc(b.id)}</strong></td><td class="mono">${esc(b.recipe)}</td>
+        ${['A', 'B', 'P'].map((k) => `<td class="mono ${suspectMat.includes(b.inputs[k].lot) ? 'bad' : ''}">${esc(b.inputs[k].lot)}</td>`).join('')}
+        <td><button type="button" class="btn ghost" data-batch="${esc(b.id)}">${on ? '보는 중' : '자세히'}</button></td></tr>`; }).join('')}</tbody>
+    </table></div>
+    ${selDetail}
+  </section>`;
+
+  const section2 = `
+  <section class="card" aria-label="커머널리티">
+    <div class="head"><h2>② 커머널리티 · NG 소켓의 공통 인자</h2><span class="muted">전체 소켓 ${com.total}개 중 NG ${com.totalNg}개 (NG율 ${pct(com.overall)}) · NG = 최대 CRES &gt; USL ${f1(SPEC.usl)} mΩ${com.untraced ? ` · 추적 불가 ${com.untraced}개 제외` : ''}</span></div>
+    <div class="scroll"><table>
+      <thead><tr><th>인자</th><th>값</th><th>사용 소켓 [개]</th><th>NG [개]</th><th>NG 점유율 [%]</th><th>NG율 [%]</th><th>전체 대비 [배]</th><th>판정</th></tr></thead>
+      <tbody>${com.rows.map((r) => `<tr class="${r.suspect ? 'warn' : ''}"><td>${esc(r.factor)}</td><td class="mono">${r.factor.endsWith('로트') ? `<button type="button" class="btn ghost mono" data-fwd="${esc(r.value)}">${esc(r.value)}</button>` : esc(r.value)}</td><td>${r.n}</td><td>${r.ng}</td><td>${pct(r.share, 0)}</td><td>${pct(r.rate, 0)}</td><td>${r.lift.toFixed(1)}</td><td class="${r.suspect ? 'bad' : 'muted'}">${r.suspect ? '의심' : r.share === 1 && r.rate <= com.overall ? '모든 소켓 공통 · 구분 불가' : '–'}</td></tr>`).join('')}</tbody>
+    </table></div>
+    <p class="muted" style="margin:0">NG 점유율 = 이 값을 쓴 NG ÷ 전체 NG, NG율 = 이 값을 쓴 소켓 중 NG 비율. 점유율이 100%여도 모든 소켓이 같은 로트를 썼다면(NG율 = 전체 NG율) 원인을 구분하지 못합니다. 의심 = NG율이 전체의 2배 이상이고 NG 3개 이상. 공통 인자는 원인 후보이지 원인 확정이 아닙니다 — 핀 맵 패턴과 소재 CoA·분석으로 확인합니다.</p>
+  </section>`;
+
+  const section3 = `
+  <section class="card" aria-label="정방향 추적">
+    <div class="head"><h2>③ 정방향 추적 · 소재 로트 → 영향 받은 소켓</h2><span class="muted">의심 로트가 어디까지 들어갔는지(격리·고객 통보 범위)</span>
+      <div class="controls"><label class="f">소재 로트 <select id="fwdSel">${MATERIAL_LOTS.map((m) => `<option value="${esc(m.lot)}" ${m.lot === fwdId ? 'selected' : ''}>${esc(m.lot)} · ${esc(m.name)}${suspectMat.includes(m.lot) ? ' · 의심' : ''}</option>`).join('')}</select></label></div></div>
+    <p style="margin:0;font-size:13px"><strong class="mono">${esc(fwdId)}</strong> → 배합 배치 ${fwd.batches.length}개(${fwd.batches.map(esc).join(', ') || '없음'}) → 소켓 <strong>${fwd.socketCount}개</strong>${(() => { const m = matOf(fwdId); return ` · 입고 ${m.receivedKg} kg · CoA ${esc(m.coa)}`; })()}</p>
+    ${fwd.sockets.length ? `<div class="scroll"><table><thead><tr><th>배합 배치</th><th>소켓 LOT</th><th>S/N 범위</th><th>소켓 [개]</th><th>NG [개]</th></tr></thead><tbody>
+      ${fwd.sockets.map((u) => { const L = lots.find((l) => l.id === u.socketLot); const ng = L.sockets.slice(u.from, u.to + 1).filter((x) => x.max > SPEC.usl).length; return `<tr><td class="mono">${esc(u.batchId)}</td><td><button type="button" class="btn ghost mono" data-trace="${esc(u.socketLot)}">${esc(u.socketLot)}</button></td><td class="mono">${esc(snOf(L, u.from))} ~ ${esc(snOf(L, u.to))}</td><td>${u.count}</td><td class="${ng ? 'bad' : ''}">${ng}</td></tr>`; }).join('')}
+    </tbody></table></div>` : '<p class="muted" style="margin:0">이 로트로 만든 소켓은 아직 없습니다(보관·배합액 상태).</p>'}
+  </section>`;
+
+  const section4 = `
+  <section class="card" aria-label="소재 재고">
+    <div class="head"><h2>④ 소재 재고 · 발주</h2><span class="muted">기준 시각 ${esc(NOW)} · 사용량 = 배합 실투입량 합계 · 최근 7일 배합 기준 하루 사용량</span>
+      <div class="controls">${['A', 'B', 'P'].map((k) => `<label class="f">${KIND_NAME[k]} 조달 [일] <input type="number" class="cap-in" data-lead="${k}" min="0" step="1" value="${state.leadDays[k]}"></label>`).join('')}
+        <label class="f">안전 재고 [일] <input type="number" class="cap-in" id="safety" min="0" step="1" value="${state.safetyDays}"></label></div></div>
+    <p class="muted mono" style="margin:0">발주점[kg] = 하루 사용량[kg/일] × (조달 기간[일] + 안전 재고[일]) · 사용 가능 잔량 = 잔량 − 의심 로트 잔량 · 판정: 사용 가능 잔량 ≤ 발주점 → 발주 필요</p>
+    <div class="scroll"><table>
+      <thead><tr><th>소재</th><th>로트</th><th>입고</th><th>개봉</th><th>유효기한</th><th>보관</th><th>입고 [kg]</th><th>사용 [kg]</th><th>잔량 [kg]</th><th>상태</th></tr></thead>
+      <tbody>${inv.map((k) => k.lots.map((l, i) => `<tr class="${l.hold || l.remainKg < 0 ? 'warn' : ''}">${i === 0 ? `<td rowspan="${k.lots.length}"><strong>${esc(k.name)}</strong></td>` : ''}<td class="mono">${esc(l.lot)}</td><td class="mono">${esc(l.receivedAt.slice(0, 10))}</td><td class="mono">${l.openedAt ? esc(l.openedAt.slice(0, 10)) : '미개봉'}</td><td class="mono">${esc(l.expiry)}</td><td>${esc(l.storage)}</td><td>${l.receivedKg.toFixed(1)}</td><td>${l.usedKg.toFixed(2)}</td><td>${l.remainKg.toFixed(2)}</td><td class="${l.hold || l.remainKg < 0 ? 'bad' : 'muted'}">${l.remainKg < 0 ? '기록 오류(음수 잔량)' : l.hold ? '의심 로트 · 사용 보류 검토' : l.usedKg === 0 ? '미사용' : '사용 중'}</td></tr>`).join('')).join('')}</tbody>
+    </table></div>
+    <div class="scroll"><table>
+      <thead><tr><th>소재</th><th>잔량 합계 [kg]</th><th>사용 가능 잔량 [kg]</th><th>하루 사용량 [kg/일]</th><th>남은 일수 [일]</th><th>발주점 [kg]</th><th>판정</th></tr></thead>
+      <tbody>${inv.map((k) => `<tr class="${k.needOrder ? 'warn' : ''}"><td><strong>${esc(k.name)}</strong></td><td>${k.remainKg.toFixed(2)}</td><td>${k.usableKg.toFixed(2)}</td><td>${k.perDay.toFixed(2)}</td><td>${Number.isFinite(k.daysLeft) ? k.daysLeft.toFixed(1) : '–'}</td><td>${k.reorderKg.toFixed(1)}</td><td class="${k.needOrder ? 'bad' : 'ok'}">${k.needOrder ? '발주 필요' : '여유'}</td></tr>`).join('')}</tbody>
+    </table></div>
+  </section>`;
+
+  const active = rules ? fifoOrder(MIX_BATCHES.filter((b) => !isDone(b)).map((b) => { const ms = mixState(b.events, NOW); return { ...b, ...ms, segments: segmentsFromEvents(b.events, NOW), res: batchStatus(b, rules) }; })) : [];
+  const count = (st) => active.filter((r) => r.res.status === st).length;
   const out = (label, a, b, unit, fmt = (x) => x.toFixed(1)) => `<tr><td>${label}</td><td>${fmt(a)}</td><td>${fmt(b)}</td><td>${unit}</td></tr>`;
-  const body = errs.length ? `<ul class="errors" role="alert">${errs.map((e) => `<li>${esc(e)}</li>`).join('')}</ul>` : `
-  <section class="kpis" aria-label="배합 관리 지표">
-    ${kpi('사용 기한 · 25 ℃', `${f1(potLifeAt(25, state.rules.base25H, state.rules.q10))} h`, '배합 직후부터 · 가정값')}
-    ${kpi('사용 기한 · 5 ℃ 냉장', `${f1(potLifeAt(5, state.rules.base25H, state.rules.q10))} h`, `10 ℃ 낮을 때마다 ${state.rules.q10}배`)}
-    ${kpi('침강 속도', `${settle.toFixed(3)} mm/h`, '스토크스 식 × (1 − φ)^4.65')}
-    ${kpi('재혼합 주기', Number.isFinite(remixH) ? `${f1(remixH)} h` : '없음', `허용 침강 ${state.settle.allowMm} mm 도달 시간`)}
-    ${kpi('폐기 대상 LOT', `${count('discard')}개`, `재혼합 필요 ${count('remix')}개 · 기한 임박 ${count('soon')}개`, count('discard') > 0)}
-  </section>
+  const inputsCard = `
+    <div class="head"><h2>⑥ 참고 계산 · 기준값, 침강, 배합량</h2><span class="muted">모두 가정값입니다. 실제 재료의 점도·반응 데이터(레오미터, DSC)로 바꿔야 합니다.</span></div>
+    <p class="muted mono" style="margin:0">사용 기한[h] = 25 ℃ 기한 × Q10^((25 − T[℃]) ÷ 10) · 침강 속도 v = 2 · Δρ · g · r² ÷ (9 · μ) × (1 − φ)^4.65 · 재혼합 주기[h] = 허용 침강 거리[mm] ÷ v[mm/h]</p>
+    <div class="head">${mixInputs('rules')}</div>
+    <div class="head">${mixInputs('settle')}</div>
+    <div class="head">${mixInputs('plan')}<button type="button" class="btn ghost" id="mixReset">기본값으로</button></div>`;
+  const section5 = errs.length ? `<section class="card" aria-label="참고 계산">${inputsCard}<ul class="errors" role="alert">${errs.map((e) => `<li>${esc(e)}</li>`).join('')}</ul></section>` : `
   <section class="card" aria-label="배합 LOT 현황">
-    <div class="head"><h2>배합 LOT 현황 · 선입선출 순서</h2><span class="muted">폐기 대상은 맨 뒤 · 사용 기한 소모 = 보관 구간별 (머문 시간 ÷ 그 온도의 사용 기한)의 합 · 남은 시간은 현재 온도 기준</span></div>
+    <div class="head"><h2>⑤ 보관·사용 중인 배합액 · 선입선출 순서</h2><span class="muted">기준 시각 ${esc(NOW)} · 폐기 ${count('discard')}개 · 재혼합 필요 ${count('remix')}개 · 기한 임박 ${count('soon')}개 · 사용 기한 소모 = 보관 구간별 (머문 시간 ÷ 그 온도의 사용 기한)의 합</span></div>
     <div class="scroll"><table>
       <thead><tr><th>순서</th><th>배합 LOT</th><th>배합 시각</th><th>보관 이력</th><th style="min-width:160px">사용 기한 소모 [%]</th><th>남은 시간 [h]</th><th>마지막 혼합 후 [h]</th><th>재혼합 [회]</th><th>점도 [Pa·s]</th><th>판정</th><th>조치 · 사유</th></tr></thead>
-      <tbody>${rows.map((r, i) => { const st = r.res.status; const usedPct = r.res.used * 100; return `<tr class="${st === 'ok' ? '' : 'warn'}">
-        <td>${st === 'discard' ? '–' : i + 1}</td><td class="mono" style="white-space:nowrap"><strong>${esc(r.id)}</strong></td><td class="mono" style="white-space:nowrap">${esc(r.mixedAt)}</td><td class="muted">${esc(histText(r.segments))}</td>
+      <tbody>${active.map((r, i) => { const st = r.res.status; const usedPct = r.res.used * 100; return `<tr class="${st === 'ok' ? '' : 'warn'}">
+        <td>${st === 'discard' ? '–' : i + 1}</td><td class="mono" style="white-space:nowrap"><button type="button" class="btn ghost mono" data-batch-any="${esc(r.id)}">${esc(r.id)}</button></td><td class="mono" style="white-space:nowrap">${esc(r.mixedAt.slice(5))}</td><td class="muted">${esc(histText(r.segments.map((g) => ({ ...g, h: +g.h.toFixed(1) }))))}</td>
         <td><div style="display:flex;align-items:center;gap:8px"><div class="bar"><div style="width:${Math.min(100, usedPct)}%;background:${usedPct >= 100 ? '#dc2626' : usedPct >= 80 ? '#c2410c' : '#1d4ed8'}"></div></div><span style="flex:0 0 52px">${usedPct.toFixed(0)}%</span></div></td>
         <td>${f1(r.res.remainH)}</td><td>${f1(r.sinceMixH)}</td><td>${r.remixCount} / ${state.rules.maxRemix}</td><td>${r.viscosityPaS}</td>
         <td class="${STATUS_CLASS[st]}" style="white-space:nowrap">${STATUS_INFO[st].label}</td><td class="muted">${esc(r.res.reasons.length ? r.res.reasons.join(' · ') : STATUS_INFO[st].action)}</td></tr>`; }).join('')}</tbody>
     </table></div>
-    <p class="muted" style="margin:0">판정 순서: 폐기(기한 초과 · 재혼합 한도 초과 · 점도 상한 초과) → 재혼합 필요(마지막 혼합 후 ≥ 재혼합 주기 ${f1(remixH)} h) → 기한 임박(남은 시간 &lt; ${state.rules.warnH} h) → 사용 가능. 재혼합은 침강만 되돌리고 사용 기한은 되돌리지 않습니다.</p>
+    <p class="muted" style="margin:0">판정 순서: 폐기(기한 초과 · 재혼합 한도 초과 · 점도 상한 초과 · 재혼합 소진 후 침강 주기 도래) → 재혼합 필요(마지막 혼합 후 ≥ ${f1(remixH)} h) → 기한 임박(남은 시간 &lt; ${state.rules.warnH} h) → 사용 가능. 재혼합은 침강만 되돌리고 사용 기한은 되돌리지 않습니다.</p>
   </section>
-  <section class="card" aria-label="배합량 시뮬레이터">
-    <div class="head"><h2>배합량 시뮬레이터 · 필요한 만큼만 만들기</h2><span class="muted">사용 가능 시간 ${f1(life.hours)} h = min(사용 기한 ${f1(workLife)} h @ ${state.plan.workTempC} ℃, 재혼합 주기 ${f1(remixH)} h × (허용 ${state.rules.maxRemix}회 + 1)) · <strong class="bad">제약: ${life.limitBy === 'remix' ? '재혼합 허용 횟수(침강)' : '사용 기한(경화 진행)'}</strong></span></div>
+  <section class="card" aria-label="참고 계산">${inputsCard}
+    <div class="kpis">
+      ${kpi('사용 기한 · 25 ℃', `${f1(potLifeAt(25, state.rules.base25H, state.rules.q10))} h`, '배합 직후부터')}
+      ${kpi('사용 기한 · 5 ℃ 냉장', `${f1(potLifeAt(5, state.rules.base25H, state.rules.q10))} h`, `10 ℃ 낮을 때마다 ${state.rules.q10}배`)}
+      ${kpi('사용 기한 · −20 ℃ 냉동', `${int(potLifeAt(-20, state.rules.base25H, state.rules.q10))} h`, 'Q10 외삽 · 실측 확인 필요')}
+      ${kpi('침강 속도', `${settle.toFixed(3)} mm/h`, '스토크스 식 × (1 − φ)^4.65')}
+      ${kpi('재혼합 주기', Number.isFinite(remixH) ? `${f1(remixH)} h` : '없음', `허용 침강 ${state.settle.allowMm} mm 도달 시간`)}
+    </div>
+    <div class="head"><h2 style="font-size:14px">배합량 시뮬레이터 · 필요한 만큼만 만들기</h2><span class="muted">사용 가능 시간 ${f1(life.hours)} h = min(사용 기한 ${f1(workLife)} h @ ${state.plan.workTempC} ℃, 재혼합 주기 ${f1(remixH)} h × (허용 ${state.rules.maxRemix}회 + 1)) · <strong class="bad">제약: ${life.limitBy === 'remix' ? '재혼합 허용 횟수(침강)' : '사용 기한(경화 진행)'}</strong></span></div>
     <p class="muted mono" style="margin:0">한 배합 사용 시간[h] = min(배합량[kg] ÷ 소비 속도[kg/h], 사용 가능 시간[h]) · 폐기량[kg/회] = 배합량 − 사용 시간 × 소비 속도 · 권장 배합량[kg] = 소비 속도 × 사용 가능 시간 × 0.8</p>
     <div class="scroll"><table><thead><tr><th>항목</th><th>현재 (${state.plan.batchKg} kg/회)</th><th>권장 (${recKg.toFixed(2)} kg/회)</th><th>단위</th></tr></thead><tbody>
       ${out('배합 횟수', cur.batches, rec.batches, '회/월')}
@@ -594,25 +744,28 @@ function renderMix() {
       ${out('재혼합 시간', cur.remixMinPerMonth / 60, rec.remixMinPerMonth / 60, 'h/월')}
     </tbody></table></div>
     <div class="scroll"><div style="min-width:640px">${lossChart(plan, recKg)}</div></div>
-    <p class="muted" style="margin:0">배합량을 줄이면 기한 초과 폐기는 사라지지만 배합 횟수와 시간이 늘어납니다. 폐기가 0이 되기 시작하는 배합량(소비 속도 × 사용 가능 시간)에 안전계수 0.8을 곱한 값을 권장값으로 둡니다. 사용 가능 시간은 사용 기한과 재혼합 허용 횟수 중 짧은 쪽이 정합니다. 소켓 환산 = 폐기량 ÷ 소켓 1개당 사용량.</p>
+    <p class="muted" style="margin:0">배합량을 줄이면 폐기는 사라지지만 배합 횟수와 시간이 늘어납니다. 폐기가 0이 되기 시작하는 배합량(소비 속도 × 사용 가능 시간)에 안전계수 0.8을 곱한 값을 권장값으로 둡니다. 소켓 환산 = 폐기량 ÷ 소켓 1개당 사용량.</p>
   </section>`;
 
   $main.innerHTML = `
-  ${header('배합 관리 · 사용 기한과 침강')}
-  <section class="card" aria-label="기준값">
-    <div class="head"><h2>기준값</h2><span class="muted">모두 가정값입니다. 실제 재료의 점도·반응 데이터(레오미터, DSC)로 바꿔야 합니다.</span></div>
-    <p class="muted mono" style="margin:0">사용 기한[h] = 25 ℃ 기한 × Q10^((25 − T[℃]) ÷ 10) · 침강 속도 v = 2 · Δρ · g · r² ÷ (9 · μ) × (1 − φ)^4.65 · 재혼합 주기[h] = 허용 침강 거리[mm] ÷ v[mm/h]</p>
-    <div class="head">${mixInputs('rules')}</div>
-    <div class="head">${mixInputs('settle')}</div>
-    <div class="head">${mixInputs('plan')}<button type="button" class="btn ghost" id="mixReset">기본값으로</button></div>
-  </section>
-  ${body}`;
+  ${header('배합 이력 · 관리', `<span class="muted">소재 로트 ${MATERIAL_LOTS.length}개 · 배합 배치 ${MIX_BATCHES.length}개 · 기준 시각 ${esc(NOW)}</span>`)}
+  ${section1}${section2}${section3}${section4}${section5}`;
+
+  $main.querySelector('#mixLotSel').addEventListener('change', (e) => { state.mixLot = e.target.value; state.mixSn = null; state.mixBatch = null; render(); });
+  $main.querySelector('#mixSnSel').addEventListener('change', (e) => { state.mixSn = e.target.value === '' ? null : Number(e.target.value); state.mixBatch = null; render(); });
+  $main.querySelectorAll('[data-batch]').forEach((b) => b.addEventListener('click', () => { state.mixBatch = b.dataset.batch; render(); }));
+  $main.querySelectorAll('[data-fwd]').forEach((b) => b.addEventListener('click', () => { state.fwdLot = b.dataset.fwd; render(); $main.querySelector('[aria-label="정방향 추적"]').scrollIntoView({ block: 'start' }); }));
+  $main.querySelector('#fwdSel').addEventListener('change', (e) => { state.fwdLot = e.target.value; render(); });
+  $main.querySelectorAll('[data-trace]').forEach((b) => b.addEventListener('click', () => { state.mixLot = b.dataset.trace; state.mixSn = null; state.mixBatch = null; render(); window.scrollTo(0, 0); }));
+  $main.querySelectorAll('[data-batch-any]').forEach((b) => b.addEventListener('click', () => { state.mixBatch = b.dataset.batchAny; render(); $main.querySelector('#batchDetail')?.scrollIntoView({ block: 'start' }); }));
+  $main.querySelectorAll('input[data-lead]').forEach((el) => el.addEventListener('change', () => { state.leadDays = { ...state.leadDays, [el.dataset.lead]: Number(el.value) }; render(); }));
+  $main.querySelector('#safety').addEventListener('change', (e) => { state.safetyDays = Number(e.target.value); render(); });
   $main.querySelectorAll('input[data-g]').forEach((el) => el.addEventListener('change', () => {
     const v = Number(el.value);
     state[el.dataset.g][el.dataset.k] = el.dataset.pct === '1' ? v / 100 : v;
     render();
   }));
-  $main.querySelector('#mixReset').addEventListener('click', () => { state.rules = { ...DEFAULT_RULES }; state.settle = { ...DEFAULT_SETTLE }; state.plan = { ...DEFAULT_PLAN }; render(); });
+  $main.querySelector('#mixReset')?.addEventListener('click', () => { state.rules = { ...DEFAULT_RULES }; state.settle = { ...DEFAULT_SETTLE }; state.plan = { ...DEFAULT_PLAN }; render(); });
 }
 
 function render() {

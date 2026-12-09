@@ -107,7 +107,7 @@ export const TRACE = {
     chain: [
       { kind: 'LSR A·B제 로트', id: 'LSR-2611-A07', note: '개봉 2026-11-28 · 냉장 보관' },
       { kind: '도전 입자 로트', id: 'PT-2610-112', note: '금 도금 두께 0.21 μm (XRF)' },
-      { kind: '배합 배치', id: 'MX-1203-05', note: '입자 부피비 30 vol%' },
+      { kind: '배합 배치', id: 'MX-1203-05', note: '입자 부피비 10 vol% (RC-10V-STD)' },
       { kind: '금형', id: 'MD-SC-118', note: '누적 사용 1,842회', warn: true },
       { kind: '소켓 LOT', id: 'RS-261203-014', note: '24개' },
     ],
@@ -123,14 +123,56 @@ export const TRACE = {
   },
 };
 
-// D 화면 배합 LOT 현황(합성). segments = 배합 후 보관 이력 [{ h: 머문 시간[h], tempC: 온도[℃] }],
-// sinceMixH = 마지막 혼합 후 경과 시간[h], remixCount = 재혼합 횟수[회], viscosityPaS = 사용 전 점도[Pa·s].
+// D 화면 배합 이력(합성). 기준 시각과 소재 로트·레시피·배합 배치.
+export const NOW = '2026-12-09 09:00';
+
+// 소재 로트. kind: A = LSR A제, B = LSR B제, P = 도전 입자(금 도금 니켈).
+export const MATERIAL_LOTS = [
+  { lot: 'LSR-2611-A07', kind: 'A', name: 'LSR A제', receivedAt: '2026-11-24 10:20', openedAt: '2026-11-28 08:00', expiry: '2027-05-24', receivedKg: 20, storage: '냉장 5 ℃', coa: '점도 45 Pa·s · 비중 1.10' },
+  { lot: 'LSR-2612-A08', kind: 'A', name: 'LSR A제', receivedAt: '2026-12-04 14:00', openedAt: null, expiry: '2027-06-04', receivedKg: 20, storage: '냉장 5 ℃', coa: '점도 46 Pa·s · 비중 1.10' },
+  { lot: 'LSR-2611-B07', kind: 'B', name: 'LSR B제', receivedAt: '2026-11-24 10:20', openedAt: '2026-11-28 08:00', expiry: '2027-05-24', receivedKg: 20, storage: '냉장 5 ℃', coa: '점도 42 Pa·s · 비중 1.10' },
+  { lot: 'LSR-2612-B08', kind: 'B', name: 'LSR B제', receivedAt: '2026-12-04 14:00', openedAt: null, expiry: '2027-06-04', receivedKg: 20, storage: '냉장 5 ℃', coa: '점도 43 Pa·s · 비중 1.10' },
+  { lot: 'PT-2610-112', kind: 'P', name: '도전 입자 (Au/Ni)', receivedAt: '2026-10-28 09:00', openedAt: '2026-11-02 08:30', expiry: '2027-10-28', receivedKg: 15, storage: '건조 보관 (데시케이터)', coa: 'Au 0.21 μm · D50 20 μm · D90 31 μm' },
+  { lot: 'PT-2611-118', kind: 'P', name: '도전 입자 (Au/Ni)', receivedAt: '2026-11-27 15:30', openedAt: '2026-12-02 13:00', expiry: '2027-11-27', receivedKg: 15, storage: '건조 보관 (데시케이터)', coa: 'Au 0.20 μm · D50 21 μm · D90 44 μm' },
+];
+
+export const RECIPES = {
+  'RC-10V-STD': { name: '도전 입자 10 vol% 표준', volFrac: 0.1, particleDensity: 8.9, fluidDensity: 1.1, tolPct: 2 },
+};
+
+// 배합 배치. inputs = 실투입량[kg], events = 이벤트 기록(tempC = 그 시각부터 머문 온도[℃]),
+// usage = 사용한 소켓 LOT과 소켓 순번 범위(0부터, 끝 포함), viscosityPaS = 사용 전 점도[Pa·s].
+const lot = (A, B, P, a, b, p) => ({ A: { lot: A, kg: a }, B: { lot: B, kg: b }, P: { lot: P, kg: p } });
+const STD = ['LSR-2611-A07', 'LSR-2611-B07'];
 export const MIX_BATCHES = [
-  { id: 'MX-1208-01', mixedAt: '12-08 06:10', segments: [{ h: 1, tempC: 25 }, { h: 20, tempC: 5 }, { h: 2, tempC: 25 }], sinceMixH: 0.5, remixCount: 1, viscosityPaS: 34 },
-  { id: 'MX-1208-02', mixedAt: '12-08 14:30', segments: [{ h: 0.5, tempC: 25 }, { h: 14, tempC: 5 }, { h: 1, tempC: 25 }], sinceMixH: 1.0, remixCount: 0, viscosityPaS: 31 },
-  { id: 'MX-1207-03', mixedAt: '12-07 22:00', segments: [{ h: 12, tempC: 25 }, { h: 6, tempC: 5 }, { h: 3, tempC: 25 }], sinceMixH: 2.6, remixCount: 1, viscosityPaS: 41 },
-  { id: 'MX-1207-02', mixedAt: '12-07 16:40', segments: [{ h: 19, tempC: 25 }, { h: 2, tempC: 25 }], sinceMixH: 0.8, remixCount: 2, viscosityPaS: 52 },
-  { id: 'MX-1206-04', mixedAt: '12-06 20:00', segments: [{ h: 6, tempC: 25 }, { h: 30, tempC: 5 }, { h: 12, tempC: 25 }], sinceMixH: 1.2, remixCount: 1, viscosityPaS: 58 },
-  { id: 'MX-1207-01', mixedAt: '12-07 09:15', segments: [{ h: 2, tempC: 25 }, { h: 24, tempC: 5 }, { h: 4, tempC: 25 }], sinceMixH: 0.6, remixCount: 4, viscosityPaS: 44 },
-  { id: 'MX-1208-03', mixedAt: '12-08 18:20', segments: [{ h: 1, tempC: 25 }, { h: 8, tempC: 5 }, { h: 3, tempC: 30 }], sinceMixH: 1.4, remixCount: 0, viscosityPaS: 63 },
+  { id: 'MX-1201-02', recipe: 'RC-10V-STD', batchKg: 2, mixedAt: '2026-11-30 15:00', inputs: lot(...STD, 'PT-2610-112', 0.527, 0.526, 0.948), viscosityPaS: 33,
+    events: [{ at: '2026-11-30 15:00', type: '배합', tempC: 25 }, { at: '2026-11-30 15:30', type: '냉동 보관', tempC: -20 }, { at: '2026-12-01 03:30', type: '냉장 이동', tempC: 5 }, { at: '2026-12-01 05:30', type: '해동(실온 복귀)', tempC: 25 }, { at: '2026-12-01 06:00', type: '재혼합', tempC: 25 }, { at: '2026-12-01 06:15', type: '충진 사용 시작', tempC: 25 }, { at: '2026-12-01 12:00', type: '사용 완료', tempC: 25 }],
+    usage: [{ socketLot: 'RS-261201-003', from: 0, to: 23 }] },
+  { id: 'MX-1202-03', recipe: 'RC-10V-STD', batchKg: 2, mixedAt: '2026-12-02 05:30', inputs: lot(...STD, 'PT-2610-112', 0.526, 0.527, 0.945), viscosityPaS: 32,
+    events: [{ at: '2026-12-02 05:30', type: '배합', tempC: 25 }, { at: '2026-12-02 06:00', type: '충진 사용 시작', tempC: 25 }, { at: '2026-12-02 07:50', type: '재혼합', tempC: 25 }, { at: '2026-12-02 12:40', type: '사용 완료', tempC: 25 }],
+    usage: [{ socketLot: 'RS-261202-006', from: 0, to: 23 }, { socketLot: 'RS-261202-009', from: 0, to: 7 }] },
+  { id: 'MX-1202-04', recipe: 'RC-10V-STD', batchKg: 2, mixedAt: '2026-12-02 13:10', inputs: lot(...STD, 'PT-2611-118', 0.519, 0.521, 0.982), viscosityPaS: 36,
+    events: [{ at: '2026-12-02 13:10', type: '배합', tempC: 25 }, { at: '2026-12-02 13:40', type: '충진 사용 시작', tempC: 25 }, { at: '2026-12-02 15:50', type: '재혼합', tempC: 25 }, { at: '2026-12-02 19:30', type: '사용 완료', tempC: 25 }],
+    usage: [{ socketLot: 'RS-261202-009', from: 8, to: 23 }] },
+  { id: 'MX-1203-05', recipe: 'RC-10V-STD', batchKg: 2, mixedAt: '2026-12-03 08:00', inputs: lot(...STD, 'PT-2610-112', 0.528, 0.525, 0.951), viscosityPaS: 34,
+    events: [{ at: '2026-12-03 08:00', type: '배합', tempC: 25 }, { at: '2026-12-03 09:26', type: '충진 사용 시작', tempC: 25 }, { at: '2026-12-03 10:20', type: '재혼합', tempC: 25 }, { at: '2026-12-03 16:30', type: '사용 완료', tempC: 25 }],
+    usage: [{ socketLot: 'RS-261203-014', from: 0, to: 23 }, { socketLot: 'RS-261203-011', from: 0, to: 11 }] },
+  { id: 'MX-1203-06', recipe: 'RC-10V-STD', batchKg: 2, mixedAt: '2026-12-03 15:40', inputs: lot(...STD, 'PT-2610-112', 0.526, 0.526, 0.946), viscosityPaS: 33,
+    events: [{ at: '2026-12-03 15:40', type: '배합', tempC: 25 }, { at: '2026-12-03 16:30', type: '충진 사용 시작', tempC: 25 }, { at: '2026-12-03 21:00', type: '사용 완료', tempC: 25 }],
+    usage: [{ socketLot: 'RS-261203-011', from: 12, to: 23 }] },
+  // 아래는 현재 보관·사용 중인 배합액(사용 완료 이벤트 없음).
+  { id: 'MX-1206-04', recipe: 'RC-10V-STD', batchKg: 2, mixedAt: '2026-12-06 20:00', inputs: lot(...STD, 'PT-2610-112', 0.527, 0.526, 0.947), viscosityPaS: 58,
+    events: [{ at: '2026-12-06 20:00', type: '배합', tempC: 25 }, { at: '2026-12-07 02:00', type: '냉장 이동', tempC: 5 }, { at: '2026-12-08 08:00', type: '해동(실온 복귀)', tempC: 25 }, { at: '2026-12-08 08:30', type: '재혼합', tempC: 25 }, { at: '2026-12-08 20:00', type: '냉장 이동', tempC: 5 }, { at: '2026-12-09 07:00', type: '해동(실온 복귀)', tempC: 25 }, { at: '2026-12-09 08:00', type: '재혼합', tempC: 25 }], usage: [] },
+  { id: 'MX-1207-01', recipe: 'RC-10V-STD', batchKg: 2, mixedAt: '2026-12-07 09:15', inputs: lot(...STD, 'PT-2610-112', 0.526, 0.527, 0.948), viscosityPaS: 44,
+    events: [{ at: '2026-12-07 09:15', type: '배합', tempC: 25 }, { at: '2026-12-07 11:15', type: '냉동 보관', tempC: -20 }, { at: '2026-12-08 11:15', type: '냉장 이동', tempC: 5 }, { at: '2026-12-09 05:00', type: '해동(실온 복귀)', tempC: 25 }, { at: '2026-12-09 05:30', type: '재혼합', tempC: 25 }, { at: '2026-12-09 06:30', type: '재혼합', tempC: 25 }, { at: '2026-12-09 07:30', type: '재혼합', tempC: 25 }, { at: '2026-12-09 08:20', type: '재혼합', tempC: 25 }], usage: [] },
+  { id: 'MX-1207-02', recipe: 'RC-10V-STD', batchKg: 2, mixedAt: '2026-12-07 16:40', inputs: lot(...STD, 'PT-2610-112', 0.527, 0.527, 0.946), viscosityPaS: 52,
+    events: [{ at: '2026-12-07 16:40', type: '배합', tempC: 25 }, { at: '2026-12-08 06:40', type: '냉장 이동', tempC: 5 }, { at: '2026-12-09 06:30', type: '해동(실온 복귀)', tempC: 25 }, { at: '2026-12-09 06:40', type: '재혼합', tempC: 25 }, { at: '2026-12-09 08:10', type: '재혼합', tempC: 25 }], usage: [] },
+  { id: 'MX-1207-03', recipe: 'RC-10V-STD', batchKg: 2, mixedAt: '2026-12-07 22:00', inputs: lot(...STD, 'PT-2610-112', 0.525, 0.528, 0.949), viscosityPaS: 41,
+    events: [{ at: '2026-12-07 22:00', type: '배합', tempC: 25 }, { at: '2026-12-08 10:00', type: '냉장 이동', tempC: 5 }, { at: '2026-12-09 04:00', type: '해동(실온 복귀)', tempC: 25 }, { at: '2026-12-09 04:30', type: '재혼합', tempC: 25 }], usage: [] },
+  { id: 'MX-1208-01', recipe: 'RC-10V-STD', batchKg: 2, mixedAt: '2026-12-08 06:10', inputs: lot(...STD, 'PT-2610-112', 0.527, 0.526, 0.948), viscosityPaS: 34,
+    events: [{ at: '2026-12-08 06:10', type: '배합', tempC: 25 }, { at: '2026-12-08 07:10', type: '냉동 보관', tempC: -20 }, { at: '2026-12-09 03:10', type: '냉장 이동', tempC: 5 }, { at: '2026-12-09 07:10', type: '해동(실온 복귀)', tempC: 25 }, { at: '2026-12-09 08:30', type: '재혼합', tempC: 25 }], usage: [] },
+  { id: 'MX-1208-02', recipe: 'RC-10V-STD', batchKg: 2, mixedAt: '2026-12-08 14:30', inputs: lot(...STD, 'PT-2610-112', 0.526, 0.526, 0.947), viscosityPaS: 31,
+    events: [{ at: '2026-12-08 14:30', type: '배합', tempC: 25 }, { at: '2026-12-08 15:00', type: '냉동 보관', tempC: -20 }, { at: '2026-12-09 05:00', type: '냉장 이동', tempC: 5 }, { at: '2026-12-09 08:00', type: '해동(실온 복귀)', tempC: 25 }, { at: '2026-12-09 08:20', type: '재혼합', tempC: 25 }], usage: [] },
+  { id: 'MX-1208-03', recipe: 'RC-10V-STD', batchKg: 2, mixedAt: '2026-12-08 18:20', inputs: lot(...STD, 'PT-2610-112', 0.526, 0.527, 0.948), viscosityPaS: 63,
+    events: [{ at: '2026-12-08 18:20', type: '배합', tempC: 25 }, { at: '2026-12-08 19:20', type: '냉장 이동', tempC: 5 }, { at: '2026-12-09 03:20', type: '해동(실온 복귀)', tempC: 30 }, { at: '2026-12-09 06:20', type: '재혼합', tempC: 25 }], usage: [] },
 ];
