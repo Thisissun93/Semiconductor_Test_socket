@@ -106,6 +106,7 @@ export function commonality(sockets, { liftMin = 2, ngMin = 3 } = {}) {
 // 발주점[kg] = 하루 사용량[kg/일] × (조달 기간[일] + 안전 재고 일수[일]).
 export function inventory(materials, batches, { now, windowDays = 7, leadDays, safetyDays = 7, holdLots = [] }) {
   if (!(windowDays > 0)) throw new Error('사용량 집계 기간[일]은 0보다 커야 합니다.');
+  if (!(Number.isFinite(safetyDays) && safetyDays >= 0)) throw new Error('안전 재고 일수[일]는 0 이상이어야 합니다.');
   const kinds = [...new Set(materials.map((m) => m.kind))];
   return kinds.map((kind) => {
     const lots = materials.filter((m) => m.kind === kind).map((m) => {
@@ -115,7 +116,7 @@ export function inventory(materials, batches, { now, windowDays = 7, leadDays, s
     const recent = batches.filter((b) => { const d = hoursBetween(b.mixedAt, now); return d >= 0 && d <= windowDays * 24; });
     const perDay = recent.reduce((a, b) => a + b.inputs[kind].kg, 0) / windowDays;
     const lead = leadDays[kind];
-    if (!(lead >= 0)) throw new Error(`${kind} 조달 기간[일]이 필요합니다.`);
+    if (!(Number.isFinite(lead) && lead >= 0)) throw new Error(`${kind} 조달 기간[일]이 필요합니다.`);
     const reorderKg = perDay * (lead + safetyDays);
     const remainKg = lots.reduce((a, l) => a + l.remainKg, 0);
     const usableKg = lots.filter((l) => !l.hold).reduce((a, l) => a + l.remainKg, 0);

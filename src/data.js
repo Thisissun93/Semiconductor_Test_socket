@@ -107,7 +107,7 @@ export const TRACE = {
     chain: [
       { kind: 'LSR A·B제 로트', id: 'LSR-2611-A07', note: '개봉 2026-11-28 · 냉장 보관' },
       { kind: '도전 입자 로트', id: 'PT-2610-112', note: '금 도금 두께 0.21 μm (XRF)' },
-      { kind: '배합 배치', id: 'MX-1203-05', note: '입자 부피비 30 vol%' },
+      { kind: '배합 배치', id: 'MX-1203-05', note: '입자 부피비 10 vol% (RC-10V-STD)' },
       { kind: '금형', id: 'MD-SC-118', note: '누적 사용 1,842회', warn: true },
       { kind: '소켓 LOT', id: 'RS-261203-014', note: '24개' },
     ],

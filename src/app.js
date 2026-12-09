@@ -585,13 +585,16 @@ function renderMix() {
   try {
     settle = settlingMmPerH(state.settle);
     remixH = remixIntervalH(settle, state.settle.allowMm);
-    rules = { ...state.rules, remixEveryH: remixH };
+    const r = { ...state.rules, remixEveryH: remixH };
     workLife = potLifeAt(state.plan.workTempC, state.rules.base25H, state.rules.q10);
     plan = { ...state.plan, potLifeH: workLife, remixEveryH: remixH, maxRemix: state.rules.maxRemix };
     life = usableLifeH(workLife, remixH, state.rules.maxRemix);
     recKg = recommendedBatchKg(plan.useKgPerH, life.hours);
     cur = batchLoss(plan);
     rec = batchLoss({ ...plan, batchKg: recKg });
+    // 보관 중 배치 판정까지 통과한 기준만 화면에 쓴다(잘못된 입력이 렌더링을 중단시키지 않도록).
+    MIX_BATCHES.forEach((b) => batchStatus(b, r));
+    rules = r;
   } catch (e) { errs.push(e.message); }
 
   // ---- 1. 역추적 ----

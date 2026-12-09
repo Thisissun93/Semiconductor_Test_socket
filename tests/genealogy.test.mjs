@@ -116,4 +116,20 @@ test('재고: 잔량·하루 사용량·발주점, 의심 로트는 사용 가�
   assert.equal(inv.find((r) => r.kind === 'A').needOrder, false);
   assert.deepEqual(P.negative, []);
   assert.throws(() => inventory(MATERIAL_LOTS, MIX_BATCHES, { now: NOW, leadDays: { A: 14, B: 14 } }), /조달 기간/);
+  // 음수 안전 재고가 발주점을 낮춰 발주 필요 판정을 숨기면 안 된다.
+  for (const bad of [-21, NaN]) {
+    assert.throws(() => inventory(MATERIAL_LOTS, MIX_BATCHES, { now: NOW, leadDays: { A: 14, B: 14, P: 21 }, safetyDays: bad }), /안전 재고/);
+  }
+});
+
+test('공정 조건 탭(TRACE)의 배합 배치 부피비가 배합 이력 레시피와 일치', async () => {
+  const { TRACE } = await import('../src/data.js');
+  for (const t of Object.values(TRACE)) {
+    for (const node of (t.chain || []).filter((n) => n.kind === '배합 배치')) {
+      const b = MIX_BATCHES.find((x) => x.id === node.id);
+      if (!b) continue;
+      const m = /(\d+(?:\.\d+)?) vol%/.exec(node.note || '');
+      if (m) assert.equal(Number(m[1]) / 100, RECIPES[b.recipe].volFrac, node.id);
+    }
+  }
 });
