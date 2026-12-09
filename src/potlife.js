@@ -50,6 +50,8 @@ export function evaluateBatch(b, rules) {
   if (used >= 1) reasons.push('사용 기한 초과');
   if (b.remixCount > rules.maxRemix) reasons.push(`재혼합 ${b.remixCount}회 > 허용 ${rules.maxRemix}회`);
   if (b.viscosityPaS > rules.viscMaxPaS) reasons.push(`점도 ${b.viscosityPaS} Pa·s > 상한 ${rules.viscMaxPaS} Pa·s`);
+  // 허용 횟수를 다 쓴 뒤 다시 침강 주기가 오면 더 섞을 수 없으므로 폐기(usableLifeH와 같은 경계).
+  if (b.remixCount === rules.maxRemix && b.sinceMixH >= rules.remixEveryH) reasons.push(`재혼합 ${rules.maxRemix}회 소진 후 침강 주기 도래`);
   let status;
   if (reasons.length) status = 'discard';
   else if (b.sinceMixH >= rules.remixEveryH) status = 'remix';

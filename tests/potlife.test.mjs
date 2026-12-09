@@ -51,6 +51,12 @@ test('LOT 판정: 폐기 사유가 재혼합·기한 임박보다 우선', () =>
   assert.equal(over.status, 'discard');
   assert.equal(over.reasons.length, 3);
   assert.equal(over.remainH, 0);
+  // 재혼합 횟수를 다 쓴 LOT: 주기 전에는 사용 가능, 주기가 오면 폐기(Codex 리뷰 반영)
+  const spent = { ...base, remixCount: rules.maxRemix };
+  assert.equal(evaluateBatch({ ...spent, sinceMixH: 1 }, rules).status, 'ok');
+  const due = evaluateBatch({ ...spent, sinceMixH: 2 }, rules);
+  assert.equal(due.status, 'discard');
+  assert.match(due.reasons[0], /소진/);
   // 남은 시간은 현재(마지막 구간) 온도 기준: 냉장 중이면 4배 길게 남는다.
   close(evaluateBatch({ ...base, segments: [{ h: 6, tempC: 25 }, { h: 0, tempC: 5 }] }, rules).remainH, 72);
 });
