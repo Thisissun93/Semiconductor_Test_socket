@@ -112,6 +112,15 @@ test('배합량 Loss: 재혼합 한도가 사용 시간을 제한하면 권장�
   assert.ok(recLoss.remixPerBatch <= p.maxRemix, '권장 배합량은 같은 화면의 폐기 기준을 어기지 않음');
 });
 
+test('배합량 Loss: 경계의 부동소수 오차로 재혼합 횟수가 허용 횟수를 넘지 않음(Codex 리뷰 반영)', () => {
+  const remixEveryH = 2.7996776680692337; // 점도 35 Pa·s일 때 재혼합 주기
+  const p = { ...DEFAULT_PLAN, batchKg: 2, potLifeH: 24, remixEveryH, maxRemix: 2 };
+  const r = batchLoss(p);
+  assert.equal(r.limitBy, 'remix');
+  assert.equal(r.remixPerBatch, 2);
+  close(r.remixMinPerMonth, r.batches * 2 * p.remixMin, 1e-9);
+});
+
 test('배합량 Loss 입력 검증', () => {
   const p = { ...DEFAULT_PLAN, potLifeH: 24, remixEveryH: 2, maxRemix: 2 };
   assert.throws(() => batchLoss({ ...p, batchKg: 0 }), /배합량/);

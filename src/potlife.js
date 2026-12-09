@@ -100,7 +100,8 @@ export function batchLoss(p) {
   const wasteKg = batchKg - usedKg;
   const batches = (hoursPerMonth * useKgPerH) / usedKg; // 회/월
   // 사용 중 재혼합 횟수: 배합 직후는 고르게 섞여 있으므로, 주기가 지날 때마다 1회.
-  const remixPerBatch = Number.isFinite(remixEveryH) ? Math.max(0, Math.ceil(useH / remixEveryH) - 1) : 0;
+  // 경계에서 useH / remixEveryH가 3.0000000000000004처럼 나와 1회 많게 세지 않도록 작은 허용오차를 빼고, 허용 횟수로 상한을 둔다.
+  const remixPerBatch = Number.isFinite(remixEveryH) ? Math.min(maxRemix, Math.max(0, Math.ceil(useH / remixEveryH - 1e-9) - 1)) : 0;
   const wastePerMonthKg = batches * wasteKg;
   return {
     useH, usedKg, wasteKg, batches, lifeH: life.hours, limitBy: life.limitBy,
