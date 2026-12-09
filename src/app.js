@@ -3,7 +3,7 @@ import { ballName, toView, parsePinCsv, summarize, classifyPattern, PATTERN_INFO
 import { imrLimits, checkRules, limitOrderWarning } from './spc.js';
 import { lineCapacity, scenario, validateStep, DEFAULT_STEPS, DEFAULT_HOURS, DEFAULT_DEMAND } from './capa.js';
 import { SPEC, LOT_DEFS, TRACE, MIX_BATCHES, generateLot, baselineSocketMax } from './data.js';
-import { potLifeAt, settlingMmPerH, remixIntervalH, evaluateBatch, fifoOrder, batchLoss, recommendedBatchKg, STATUS_INFO, DEFAULT_RULES, DEFAULT_SETTLE, DEFAULT_PLAN } from './potlife.js';
+import { potLifeAt, settlingMmPerH, remixIntervalH, usableLifeH, evaluateBatch, fifoOrder, batchLoss, recommendedBatchKg, STATUS_INFO, DEFAULT_RULES, DEFAULT_SETTLE, DEFAULT_PLAN } from './potlife.js';
 import { evaluate } from './trace.js';
 
 const $main = document.getElementById('main');
@@ -546,15 +546,16 @@ function lossChart(base, recKg) {
 
 function renderMix() {
   const errs = [];
-  let settle = null; let remixH = null; let rows = []; let plan = null; let cur = null; let rec = null; let recKg = null; let workLife = null;
+  let settle = null; let remixH = null; let rows = []; let plan = null; let cur = null; let rec = null; let recKg = null; let workLife = null; let life = null;
   try {
     settle = settlingMmPerH(state.settle);
     remixH = remixIntervalH(settle, state.settle.allowMm);
     const rules = { ...state.rules, remixEveryH: remixH };
     rows = fifoOrder(MIX_BATCHES.map((b) => ({ ...b, res: evaluateBatch(b, rules) })));
     workLife = potLifeAt(state.plan.workTempC, state.rules.base25H, state.rules.q10);
-    plan = { ...state.plan, potLifeH: workLife, remixEveryH: remixH };
-    recKg = recommendedBatchKg(plan.useKgPerH, workLife);
+    plan = { ...state.plan, potLifeH: workLife, remixEveryH: remixH, maxRemix: state.rules.maxRemix };
+    life = usableLifeH(workLife, remixH, state.rules.maxRemix);
+    recKg = recommendedBatchKg(plan.useKgPerH, life.hours);
     cur = batchLoss(plan);
     rec = batchLoss({ ...plan, batchKg: recKg });
   } catch (e) { errs.push(e.message); }
@@ -582,8 +583,8 @@ function renderMix() {
     <p class="muted" style="margin:0">판정 순서: 폐기(기한 초과 · 재혼합 한도 초과 · 점도 상한 초과) → 재혼합 필요(마지막 혼합 후 ≥ 재혼합 주기 ${f1(remixH)} h) → 기한 임박(남은 시간 &lt; ${state.rules.warnH} h) → 사용 가능. 재혼합은 침강만 되돌리고 사용 기한은 되돌리지 않습니다.</p>
   </section>
   <section class="card" aria-label="배합량 시뮬레이터">
-    <div class="head"><h2>배합량 시뮬레이터 · 필요한 만큼만 만들기</h2><span class="muted">작업 온도 ${state.plan.workTempC} ℃의 사용 기한 ${f1(workLife)} h 기준</span></div>
-    <p class="muted mono" style="margin:0">한 배합 사용 시간[h] = min(배합량[kg] ÷ 소비 속도[kg/h], 사용 기한[h]) · 폐기량[kg/회] = 배합량 − 사용 시간 × 소비 속도 · 권장 배합량[kg] = 소비 속도 × 사용 기한 × 0.8</p>
+    <div class="head"><h2>배합량 시뮬레이터 · 필요한 만큼만 만들기</h2><span class="muted">사용 가능 시간 ${f1(life.hours)} h = min(사용 기한 ${f1(workLife)} h @ ${state.plan.workTempC} ℃, 재혼합 주기 ${f1(remixH)} h × (허용 ${state.rules.maxRemix}회 + 1)) · <strong class="bad">제약: ${life.limitBy === 'remix' ? '재혼합 허용 횟수(침강)' : '사용 기한(경화 진행)'}</strong></span></div>
+    <p class="muted mono" style="margin:0">한 배합 사용 시간[h] = min(배합량[kg] ÷ 소비 속도[kg/h], 사용 가능 시간[h]) · 폐기량[kg/회] = 배합량 − 사용 시간 × 소비 속도 · 권장 배합량[kg] = 소비 속도 × 사용 가능 시간 × 0.8</p>
     <div class="scroll"><table><thead><tr><th>항목</th><th>현재 (${state.plan.batchKg} kg/회)</th><th>권장 (${recKg.toFixed(2)} kg/회)</th><th>단위</th></tr></thead><tbody>
       ${out('배합 횟수', cur.batches, rec.batches, '회/월')}
       ${out('폐기량', cur.wastePerMonthKg, rec.wastePerMonthKg, 'kg/월', (x) => x.toFixed(2))}
@@ -593,7 +594,7 @@ function renderMix() {
       ${out('재혼합 시간', cur.remixMinPerMonth / 60, rec.remixMinPerMonth / 60, 'h/월')}
     </tbody></table></div>
     <div class="scroll"><div style="min-width:640px">${lossChart(plan, recKg)}</div></div>
-    <p class="muted" style="margin:0">배합량을 줄이면 기한 초과 폐기는 사라지지만 배합 횟수와 시간이 늘어납니다. 폐기가 0이 되기 시작하는 배합량(소비 속도 × 사용 기한)에서 안전계수 0.8을 곱한 값을 권장값으로 둡니다. 소켓 환산 = 폐기량 ÷ 소켓 1개당 사용량.</p>
+    <p class="muted" style="margin:0">배합량을 줄이면 기한 초과 폐기는 사라지지만 배합 횟수와 시간이 늘어납니다. 폐기가 0이 되기 시작하는 배합량(소비 속도 × 사용 가능 시간)에 안전계수 0.8을 곱한 값을 권장값으로 둡니다. 사용 가능 시간은 사용 기한과 재혼합 허용 횟수 중 짧은 쪽이 정합니다. 소켓 환산 = 폐기량 ÷ 소켓 1개당 사용량.</p>
   </section>`;
 
   $main.innerHTML = `

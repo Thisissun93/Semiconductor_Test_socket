@@ -70,28 +70,38 @@ export function fifoOrder(rows) {
   return [...rows].sort((a, b) => (a.res.status === 'discard') - (b.res.status === 'discard') || a.mixedAt.localeCompare(b.mixedAt));
 }
 
+// 한 배합을 쓸 수 있는 시간[h] = min(사용 기한, 재혼합 주기 × (허용 재혼합 횟수 + 1)).
+// 재혼합을 허용 횟수만큼 하고 나면 다음 주기에는 폐기해야 하므로, 침강도 사용 시간을 제한한다.
+export function usableLifeH(potLifeH, remixEveryH, maxRemix) {
+  if (!(potLifeH > 0)) throw new Error('사용 기한[h]은 0보다 커야 합니다.');
+  if (!(remixEveryH > 0)) throw new Error('재혼합 주기[h]는 0보다 커야 합니다.');
+  if (!(Number.isInteger(maxRemix) && maxRemix >= 0)) throw new Error('재혼합 허용 횟수[회]는 0 이상의 정수여야 합니다.');
+  const byRemix = remixEveryH * (maxRemix + 1); // remixEveryH가 Infinity면 Infinity
+  return byRemix < potLifeH ? { hours: byRemix, limitBy: 'remix' } : { hours: potLifeH, limitBy: 'potlife' };
+}
+
 // 배합량[kg]에 따른 월 Loss.
-// 한 배합을 쓰는 시간은 min(배합량 ÷ 소비 속도, 사용 기한). 기한까지 다 못 쓴 양은 폐기된다.
+// 한 배합을 쓰는 시간은 min(배합량 ÷ 소비 속도, 사용 가능 시간). 그때까지 다 못 쓴 양은 폐기된다.
 export function batchLoss(p) {
-  const { batchKg, useKgPerH, potLifeH, mixMin, remixMin, remixEveryH, hoursPerMonth, gramPerSocket } = p;
+  const { batchKg, useKgPerH, potLifeH, mixMin, remixMin, remixEveryH, maxRemix, hoursPerMonth, gramPerSocket } = p;
   if (!(batchKg > 0)) throw new Error('배합량[kg]은 0보다 커야 합니다.');
   if (!(useKgPerH > 0)) throw new Error('소비 속도[kg/h]는 0보다 커야 합니다.');
   if (!(potLifeH > 0)) throw new Error('사용 기한[h]은 0보다 커야 합니다.');
   if (!(hoursPerMonth > 0)) throw new Error('월 가동 시간[h/월]은 0보다 커야 합니다.');
   if (!(mixMin >= 0 && remixMin >= 0)) throw new Error('혼합 시간[min]은 0 이상이어야 합니다.');
   if (!(gramPerSocket > 0)) throw new Error('소켓 1개당 사용량[g/개]은 0보다 커야 합니다.');
-  if (!(remixEveryH > 0)) throw new Error('재혼합 주기[h]는 0보다 커야 합니다.');
-  // 기한 안에 다 쓰면 사용량 = 배합량(부동소수 오차로 폐기량이 생기지 않게 분기).
-  const fits = batchKg / useKgPerH <= potLifeH;
-  const useH = fits ? batchKg / useKgPerH : potLifeH;
-  const usedKg = fits ? batchKg : potLifeH * useKgPerH;
+  const life = usableLifeH(potLifeH, remixEveryH, maxRemix);
+  // 사용 가능 시간 안에 다 쓰면 사용량 = 배합량(부동소수 오차로 폐기량이 생기지 않게 분기).
+  const fits = batchKg / useKgPerH <= life.hours;
+  const useH = fits ? batchKg / useKgPerH : life.hours;
+  const usedKg = fits ? batchKg : life.hours * useKgPerH;
   const wasteKg = batchKg - usedKg;
   const batches = (hoursPerMonth * useKgPerH) / usedKg; // 회/월
   // 사용 중 재혼합 횟수: 배합 직후는 고르게 섞여 있으므로, 주기가 지날 때마다 1회.
   const remixPerBatch = Number.isFinite(remixEveryH) ? Math.max(0, Math.ceil(useH / remixEveryH) - 1) : 0;
   const wastePerMonthKg = batches * wasteKg;
   return {
-    useH, usedKg, wasteKg, batches,
+    useH, usedKg, wasteKg, batches, lifeH: life.hours, limitBy: life.limitBy,
     wastePerMonthKg,
     wasteRate: wasteKg / batchKg,
     wasteSocketsPerMonth: (wastePerMonthKg * 1000) / gramPerSocket,
@@ -101,15 +111,17 @@ export function batchLoss(p) {
   };
 }
 
-// 권장 배합량[kg] = 소비 속도[kg/h] × 사용 기한[h] × 안전계수.
-export function recommendedBatchKg(useKgPerH, potLifeH, safety = 0.8) {
+// 권장 배합량[kg] = 소비 속도[kg/h] × 사용 가능 시간[h] × 안전계수.
+// 사용 가능 시간에는 사용 기한과 재혼합 허용 횟수가 함께 반영돼야 한다(usableLifeH).
+export function recommendedBatchKg(useKgPerH, lifeH, safety = 0.8) {
   if (!(safety > 0 && safety <= 1)) throw new Error('안전계수는 0 초과 1 이하여야 합니다.');
-  return useKgPerH * potLifeH * safety;
+  if (!(useKgPerH > 0 && lifeH > 0 && Number.isFinite(lifeH))) throw new Error('소비 속도[kg/h]와 사용 가능 시간[h]은 0보다 커야 합니다.');
+  return useKgPerH * lifeH * safety;
 }
 
 // 재혼합 주기(remixEveryH)는 침강 계산값을 화면에서 넣는다.
-export const DEFAULT_RULES = { base25H: 24, q10: 2, maxRemix: 2, viscMaxPaS: 60, warnH: 4 };
-// 허용 침강 0.2 mm → 재혼합 주기 약 1.6 h. B 화면의 '배합 후 충진 시작까지 90 min 이내' 기준과 같은 크기.
-export const DEFAULT_SETTLE = { diameterUm: 20, particleDensity: 8.9, fluidDensity: 1.1, viscosityPaS: 30, volumeFraction: 0.1, allowMm: 0.2 };
+export const DEFAULT_RULES = { base25H: 24, q10: 2, maxRemix: 3, viscMaxPaS: 60, warnH: 4 };
+// 허용 침강 0.3 mm → 재혼합 주기 약 2.4 h, 재혼합 3회 허용 → 사용 가능 시간 약 9.6 h(사용 기한 24 h보다 짧음).
+export const DEFAULT_SETTLE = { diameterUm: 20, particleDensity: 8.9, fluidDensity: 1.1, viscosityPaS: 30, volumeFraction: 0.1, allowMm: 0.3 };
 // 소비 속도 0.15 kg/h ≈ 월 수요 38,500 개/월 × 2.4 g/개 ÷ 600 h/월 (C 화면 기본값, B 화면 충진량과 맞춤).
-export const DEFAULT_PLAN = { batchKg: 5, useKgPerH: 0.15, workTempC: 25, mixMin: 40, remixMin: 5, hoursPerMonth: 600, gramPerSocket: 2.4 };
+export const DEFAULT_PLAN = { batchKg: 2, useKgPerH: 0.15, workTempC: 25, mixMin: 15, remixMin: 5, hoursPerMonth: 600, gramPerSocket: 2.4 };

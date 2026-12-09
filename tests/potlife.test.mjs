@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { potLifeAt, consumedFraction, settlingMmPerH, remixIntervalH, evaluateBatch, fifoOrder, batchLoss, recommendedBatchKg, DEFAULT_RULES, DEFAULT_SETTLE, DEFAULT_PLAN } from '../src/potlife.js';
+import { potLifeAt, consumedFraction, settlingMmPerH, remixIntervalH, usableLifeH, evaluateBatch, fifoOrder, batchLoss, recommendedBatchKg, DEFAULT_RULES, DEFAULT_SETTLE, DEFAULT_PLAN } from '../src/potlife.js';
 import { MIX_BATCHES } from '../src/data.js';
 
 const close = (a, b, tol = 1e-9) => assert.ok(Math.abs(a - b) <= tol, `${a} ≠ ${b}`);
@@ -47,7 +47,7 @@ test('LOT 판정: 폐기 사유가 재혼합·기한 임박보다 우선', () =>
   close(evaluateBatch(base, rules).remainH, 18);
   assert.equal(evaluateBatch({ ...base, sinceMixH: 2 }, rules).status, 'remix');
   assert.equal(evaluateBatch({ ...base, segments: [{ h: 21, tempC: 25 }] }, rules).status, 'soon');
-  const over = evaluateBatch({ ...base, segments: [{ h: 30, tempC: 25 }], sinceMixH: 3, remixCount: 3, viscosityPaS: 70 }, rules);
+  const over = evaluateBatch({ ...base, segments: [{ h: 30, tempC: 25 }], sinceMixH: 3, remixCount: 4, viscosityPaS: 70 }, rules);
   assert.equal(over.status, 'discard');
   assert.equal(over.reasons.length, 3);
   assert.equal(over.remainH, 0);
@@ -64,9 +64,18 @@ test('선입선출: 폐기 대상은 뒤로, 나머지는 배합 시각 순', ()
   assert.deepEqual(fifoOrder(rows).map((r) => r.mixedAt), ['12-07 12:00', '12-08 10:00', '12-07 10:00']);
 });
 
-test('배합량 Loss: 기한 안에 다 쓰면 폐기 0, 넘치면 남은 양이 폐기', () => {
-  const p = { ...DEFAULT_PLAN, potLifeH: 24, remixEveryH: Infinity };
+test('사용 가능 시간: 사용 기한과 재혼합 한도 중 짧은 쪽', () => {
+  assert.deepEqual(usableLifeH(24, 2.4, 3), { hours: 2.4 * 4, limitBy: 'remix' });
+  assert.deepEqual(usableLifeH(24, 10, 3), { hours: 24, limitBy: 'potlife' });
+  assert.deepEqual(usableLifeH(24, Infinity, 0), { hours: 24, limitBy: 'potlife' });
+  assert.throws(() => usableLifeH(24, 2, 1.5), /정수/);
+  assert.throws(() => usableLifeH(24, 0, 2), /재혼합 주기/);
+});
+
+test('배합량 Loss: 사용 가능 시간 안에 다 쓰면 폐기 0, 넘치면 남은 양이 폐기', () => {
+  const p = { ...DEFAULT_PLAN, batchKg: 5, potLifeH: 24, remixEveryH: Infinity, maxRemix: 3 };
   const big = batchLoss(p); // 5 kg, 0.15 kg/h × 24 h = 3.6 kg 사용
+  assert.equal(big.limitBy, 'potlife');
   close(big.usedKg, 3.6, 1e-12);
   close(big.wasteKg, 1.4, 1e-12);
   close(big.wasteRate, 0.28, 1e-12);
@@ -79,17 +88,32 @@ test('배합량 Loss: 기한 안에 다 쓰면 폐기 0, 넘치면 남은 양이
   const small = batchLoss({ ...p, batchKg: rec });
   assert.equal(small.wasteKg, 0, '부동소수 오차로 폐기량이 생기면 안 됨');
   assert.ok(small.mixMinPerMonth > big.mixMinPerMonth, '작게 나누면 배합 횟수(시간)는 늘어난다');
-  // 24 h 동안 1.6 h마다 재혼합: 24 ÷ 1.6 = 15구간, 첫 구간은 배합 직후라 재혼합 14회.
-  assert.equal(batchLoss({ ...p, remixEveryH: 1.6 }).remixPerBatch, 14);
+});
+
+test('배합량 Loss: 재혼합 한도가 사용 시간을 제한하면 권장값도 그 기준(Codex 리뷰 반영)', () => {
+  // 재혼합 주기 2 h, 허용 2회 → 사용 가능 6 h. 사용 기한 24 h보다 짧다.
+  const p = { ...DEFAULT_PLAN, batchKg: 5, potLifeH: 24, remixEveryH: 2, maxRemix: 2 };
+  const r = batchLoss(p);
+  assert.equal(r.limitBy, 'remix');
+  close(r.useH, 6, 1e-12);
+  close(r.usedKg, 0.9, 1e-12); // 0.15 kg/h × 6 h
+  close(r.wasteKg, 4.1, 1e-12);
+  assert.equal(r.remixPerBatch, 2, '재혼합 횟수가 허용 횟수를 넘지 않음');
+  const rec = recommendedBatchKg(p.useKgPerH, usableLifeH(24, 2, 2).hours);
+  close(rec, 0.72, 1e-12);
+  const recLoss = batchLoss({ ...p, batchKg: rec });
+  assert.equal(recLoss.wasteKg, 0);
+  assert.ok(recLoss.remixPerBatch <= p.maxRemix, '권장 배합량은 같은 화면의 폐기 기준을 어기지 않음');
 });
 
 test('배합량 Loss 입력 검증', () => {
-  const p = { ...DEFAULT_PLAN, potLifeH: 24, remixEveryH: 2 };
+  const p = { ...DEFAULT_PLAN, potLifeH: 24, remixEveryH: 2, maxRemix: 2 };
   assert.throws(() => batchLoss({ ...p, batchKg: 0 }), /배합량/);
   assert.throws(() => batchLoss({ ...p, useKgPerH: 0 }), /소비 속도/);
   assert.throws(() => batchLoss({ ...p, gramPerSocket: 0 }), /사용량/);
   assert.throws(() => batchLoss({ ...p, remixEveryH: 0 }), /재혼합 주기/);
   assert.throws(() => recommendedBatchKg(1, 1, 1.2), /안전계수/);
+  assert.throws(() => recommendedBatchKg(1, Infinity), /사용 가능 시간/);
 });
 
 test('합성 배합 LOT: 판정 4종이 모두 나타난다', () => {

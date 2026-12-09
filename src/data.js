@@ -128,9 +128,9 @@ export const TRACE = {
 export const MIX_BATCHES = [
   { id: 'MX-1208-01', mixedAt: '12-08 06:10', segments: [{ h: 1, tempC: 25 }, { h: 20, tempC: 5 }, { h: 2, tempC: 25 }], sinceMixH: 0.5, remixCount: 1, viscosityPaS: 34 },
   { id: 'MX-1208-02', mixedAt: '12-08 14:30', segments: [{ h: 0.5, tempC: 25 }, { h: 14, tempC: 5 }, { h: 1, tempC: 25 }], sinceMixH: 1.0, remixCount: 0, viscosityPaS: 31 },
-  { id: 'MX-1207-03', mixedAt: '12-07 22:00', segments: [{ h: 12, tempC: 25 }, { h: 6, tempC: 5 }, { h: 3, tempC: 25 }], sinceMixH: 2.1, remixCount: 1, viscosityPaS: 41 },
+  { id: 'MX-1207-03', mixedAt: '12-07 22:00', segments: [{ h: 12, tempC: 25 }, { h: 6, tempC: 5 }, { h: 3, tempC: 25 }], sinceMixH: 2.6, remixCount: 1, viscosityPaS: 41 },
   { id: 'MX-1207-02', mixedAt: '12-07 16:40', segments: [{ h: 19, tempC: 25 }, { h: 2, tempC: 25 }], sinceMixH: 0.8, remixCount: 2, viscosityPaS: 52 },
   { id: 'MX-1206-04', mixedAt: '12-06 20:00', segments: [{ h: 6, tempC: 25 }, { h: 30, tempC: 5 }, { h: 12, tempC: 25 }], sinceMixH: 1.2, remixCount: 1, viscosityPaS: 58 },
-  { id: 'MX-1207-01', mixedAt: '12-07 09:15', segments: [{ h: 2, tempC: 25 }, { h: 24, tempC: 5 }, { h: 4, tempC: 25 }], sinceMixH: 0.6, remixCount: 3, viscosityPaS: 44 },
+  { id: 'MX-1207-01', mixedAt: '12-07 09:15', segments: [{ h: 2, tempC: 25 }, { h: 24, tempC: 5 }, { h: 4, tempC: 25 }], sinceMixH: 0.6, remixCount: 4, viscosityPaS: 44 },
   { id: 'MX-1208-03', mixedAt: '12-08 18:20', segments: [{ h: 1, tempC: 25 }, { h: 8, tempC: 5 }, { h: 3, tempC: 30 }], sinceMixH: 1.4, remixCount: 0, viscosityPaS: 63 },
 ];
