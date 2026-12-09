@@ -2,7 +2,8 @@
 import { ballName, toView, parsePinCsv, summarize, classifyPattern, PATTERN_INFO } from './pinmap.js';
 import { imrLimits, checkRules, limitOrderWarning } from './spc.js';
 import { lineCapacity, scenario, validateStep, DEFAULT_STEPS, DEFAULT_HOURS, DEFAULT_DEMAND } from './capa.js';
-import { SPEC, LOT_DEFS, TRACE, generateLot, baselineSocketMax } from './data.js';
+import { SPEC, LOT_DEFS, TRACE, MIX_BATCHES, generateLot, baselineSocketMax } from './data.js';
+import { potLifeAt, settlingMmPerH, remixIntervalH, usableLifeH, evaluateBatch, fifoOrder, batchLoss, recommendedBatchKg, STATUS_INFO, DEFAULT_RULES, DEFAULT_SETTLE, DEFAULT_PLAN } from './potlife.js';
 import { evaluate } from './trace.js';
 
 const $main = document.getElementById('main');
@@ -41,6 +42,9 @@ const state = {
   steps: DEFAULT_STEPS.map((s) => ({ ...s })),
   hours: DEFAULT_HOURS,
   demand: DEFAULT_DEMAND,
+  rules: { ...DEFAULT_RULES },
+  settle: { ...DEFAULT_SETTLE },
+  plan: { ...DEFAULT_PLAN },
 };
 
 function curLot() { return lots.find((l) => l.id === state.lot); }
@@ -472,9 +476,148 @@ function renderCapa() {
   $main.querySelector('#reset').addEventListener('click', () => { state.steps = DEFAULT_STEPS.map((s) => ({ ...s })); state.hours = DEFAULT_HOURS; state.demand = DEFAULT_DEMAND; render(); });
 }
 
+// ---------- D. 배합 관리 ----------
+const MIX_FIELDS = {
+  rules: [
+    ['base25H', '25 ℃ 사용 기한 [h]', 1, 0.5],
+    ['q10', 'Q10 [배/10 ℃]', 0.1, 1.1],
+    ['maxRemix', '재혼합 허용 [회]', 1, 0],
+    ['viscMaxPaS', '사용 전 점도 상한 [Pa·s]', 1, 1],
+    ['warnH', '기한 임박 경고 [h]', 0.5, 0],
+  ],
+  settle: [
+    ['diameterUm', '입자 지름 [μm]', 1, 1],
+    ['particleDensity', '입자 밀도 [g/cm³]', 0.1, 0.1],
+    ['fluidDensity', '실리콘 밀도 [g/cm³]', 0.01, 0.5],
+    ['viscosityPaS', '배합액 점도 [Pa·s]', 1, 0.1],
+    ['volumeFraction', '입자 부피비 [%]', 1, 0, true],
+    ['allowMm', '허용 침강 거리 [mm]', 0.05, 0.01],
+  ],
+  plan: [
+    ['batchKg', '배합량 [kg/회]', 0.1, 0.1],
+    ['useKgPerH', '소비 속도 [kg/h]', 0.01, 0.01],
+    ['workTempC', '작업 온도 [℃]', 1, -40],
+    ['mixMin', '배합 시간 [min/회]', 1, 0],
+    ['remixMin', '재혼합 시간 [min/회]', 1, 0],
+    ['hoursPerMonth', '월 가동 시간 [h/월]', 10, 1],
+    ['gramPerSocket', '소켓 1개당 사용량 [g/개]', 0.1, 0.1],
+  ],
+};
+
+function mixInputs(group) {
+  return MIX_FIELDS[group].map(([k, label, step, min, isPct]) => {
+    const v = state[group][k];
+    const shown = isPct ? +(v * 100).toFixed(2) : v;
+    return `<label class="f">${label} <input type="number" class="cap-in" data-g="${group}" data-k="${k}" data-pct="${isPct ? 1 : 0}" step="${step}" min="${min}" value="${shown}"></label>`;
+  }).join('');
+}
+
+const STATUS_CLASS = { ok: 'ok', soon: 'bad', remix: 'bad', discard: 'bad' };
+const histText = (segs) => segs.map((g) => `${g.tempC} ℃ ${g.h} h`).join(' → ');
+
+function lossChart(base, recKg) {
+  // 아주 작은 배합량에서는 배합 횟수가 폭증해 그래프가 눌리므로 권장값의 40%부터 그린다.
+  const minKg = Math.min(base.batchKg, recKg) * 0.4;
+  const maxKg = Math.max(base.batchKg, recKg) * 1.6;
+  const xs = Array.from({ length: 41 }, (_, i) => minKg + ((maxKg - minKg) * i) / 40);
+  const pts = xs.map((kg) => ({ kg, r: batchLoss({ ...base, batchKg: kg }) }));
+  const W = 900; const H = 290; const L = 56; const R = 70; const T = 20; const B = 210;
+  const wMax = Math.max(1, ...pts.map((p) => p.r.wastePerMonthKg)) * 1.1;
+  const mMax = Math.max(1, ...pts.map((p) => p.r.mixMinPerMonth / 60)) * 1.1;
+  const X = (kg) => L + ((kg - minKg) / (maxKg - minKg)) * (W - L - R);
+  const Yw = (v) => B - (v / wMax) * (B - T);
+  const Ym = (v) => B - (v / mMax) * (B - T);
+  const line = (f, color) => `<polyline points="${pts.map((p) => `${X(p.kg).toFixed(1)},${f(p).toFixed(1)}`).join(' ')}" fill="none" stroke="${color}" stroke-width="2.5"/>`;
+  const vline = (kg, color, label, dy) => `<line x1="${X(kg)}" x2="${X(kg)}" y1="${T}" y2="${B}" stroke="${color}" stroke-dasharray="5 4"/><text x="${X(kg) + 5}" y="${T + 12 + dy}" font-size="12" font-weight="600" fill="${color}">${label}</text>`;
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map((t) => { const kg = minKg + (maxKg - minKg) * t; return `<text x="${X(kg)}" y="${B + 18}" font-size="12" text-anchor="middle" fill="#475569">${kg.toFixed(1)}</text>`; }).join('');
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="배합량에 따른 월 폐기량과 월 배합 시간" style="width:100%;height:auto">
+    <line x1="${L}" x2="${W - R}" y1="${B}" y2="${B}" stroke="#cbd5e1"/>
+    ${line((p) => Yw(p.r.wastePerMonthKg), '#dc2626')}${line((p) => Ym(p.r.mixMinPerMonth / 60), '#1d4ed8')}
+    ${vline(recKg, '#15803d', `권장 ${recKg.toFixed(2)} kg`, 0)}${vline(base.batchKg, '#334155', `현재 ${base.batchKg} kg`, 16)}
+    <text x="${L - 6}" y="${T + 4}" font-size="11" text-anchor="end" fill="#b91c1c">${wMax.toFixed(0)}</text>
+    <text x="${L - 6}" y="${B}" font-size="11" text-anchor="end" fill="#b91c1c">0</text>
+    <text x="${W - R + 6}" y="${T + 4}" font-size="11" fill="#1d4ed8">${mMax.toFixed(0)}</text>
+    <text x="${W - R + 6}" y="${B}" font-size="11" fill="#1d4ed8">0</text>${ticks}
+    <text x="${L}" y="${H - 6}" font-size="12" fill="#b91c1c">── 월 폐기량 [kg/월] (왼쪽 축)</text>
+    <text x="${W - R}" y="${H - 6}" font-size="12" text-anchor="end" fill="#1d4ed8">── 월 배합 시간 [h/월] (오른쪽 축)</text>
+    <text x="${(L + W - R) / 2}" y="${B + 40}" font-size="12" text-anchor="middle" fill="#475569">배합량 [kg/회]</text>
+  </svg>`;
+}
+
+function renderMix() {
+  const errs = [];
+  let settle = null; let remixH = null; let rows = []; let plan = null; let cur = null; let rec = null; let recKg = null; let workLife = null; let life = null;
+  try {
+    settle = settlingMmPerH(state.settle);
+    remixH = remixIntervalH(settle, state.settle.allowMm);
+    const rules = { ...state.rules, remixEveryH: remixH };
+    rows = fifoOrder(MIX_BATCHES.map((b) => ({ ...b, res: evaluateBatch(b, rules) })));
+    workLife = potLifeAt(state.plan.workTempC, state.rules.base25H, state.rules.q10);
+    plan = { ...state.plan, potLifeH: workLife, remixEveryH: remixH, maxRemix: state.rules.maxRemix };
+    life = usableLifeH(workLife, remixH, state.rules.maxRemix);
+    recKg = recommendedBatchKg(plan.useKgPerH, life.hours);
+    cur = batchLoss(plan);
+    rec = batchLoss({ ...plan, batchKg: recKg });
+  } catch (e) { errs.push(e.message); }
+
+  const count = (st) => rows.filter((r) => r.res.status === st).length;
+  const out = (label, a, b, unit, fmt = (x) => x.toFixed(1)) => `<tr><td>${label}</td><td>${fmt(a)}</td><td>${fmt(b)}</td><td>${unit}</td></tr>`;
+  const body = errs.length ? `<ul class="errors" role="alert">${errs.map((e) => `<li>${esc(e)}</li>`).join('')}</ul>` : `
+  <section class="kpis" aria-label="배합 관리 지표">
+    ${kpi('사용 기한 · 25 ℃', `${f1(potLifeAt(25, state.rules.base25H, state.rules.q10))} h`, '배합 직후부터 · 가정값')}
+    ${kpi('사용 기한 · 5 ℃ 냉장', `${f1(potLifeAt(5, state.rules.base25H, state.rules.q10))} h`, `10 ℃ 낮을 때마다 ${state.rules.q10}배`)}
+    ${kpi('침강 속도', `${settle.toFixed(3)} mm/h`, '스토크스 식 × (1 − φ)^4.65')}
+    ${kpi('재혼합 주기', Number.isFinite(remixH) ? `${f1(remixH)} h` : '없음', `허용 침강 ${state.settle.allowMm} mm 도달 시간`)}
+    ${kpi('폐기 대상 LOT', `${count('discard')}개`, `재혼합 필요 ${count('remix')}개 · 기한 임박 ${count('soon')}개`, count('discard') > 0)}
+  </section>
+  <section class="card" aria-label="배합 LOT 현황">
+    <div class="head"><h2>배합 LOT 현황 · 선입선출 순서</h2><span class="muted">폐기 대상은 맨 뒤 · 사용 기한 소모 = 보관 구간별 (머문 시간 ÷ 그 온도의 사용 기한)의 합 · 남은 시간은 현재 온도 기준</span></div>
+    <div class="scroll"><table>
+      <thead><tr><th>순서</th><th>배합 LOT</th><th>배합 시각</th><th>보관 이력</th><th style="min-width:160px">사용 기한 소모 [%]</th><th>남은 시간 [h]</th><th>마지막 혼합 후 [h]</th><th>재혼합 [회]</th><th>점도 [Pa·s]</th><th>판정</th><th>조치 · 사유</th></tr></thead>
+      <tbody>${rows.map((r, i) => { const st = r.res.status; const usedPct = r.res.used * 100; return `<tr class="${st === 'ok' ? '' : 'warn'}">
+        <td>${st === 'discard' ? '–' : i + 1}</td><td class="mono" style="white-space:nowrap"><strong>${esc(r.id)}</strong></td><td class="mono" style="white-space:nowrap">${esc(r.mixedAt)}</td><td class="muted">${esc(histText(r.segments))}</td>
+        <td><div style="display:flex;align-items:center;gap:8px"><div class="bar"><div style="width:${Math.min(100, usedPct)}%;background:${usedPct >= 100 ? '#dc2626' : usedPct >= 80 ? '#c2410c' : '#1d4ed8'}"></div></div><span style="flex:0 0 52px">${usedPct.toFixed(0)}%</span></div></td>
+        <td>${f1(r.res.remainH)}</td><td>${f1(r.sinceMixH)}</td><td>${r.remixCount} / ${state.rules.maxRemix}</td><td>${r.viscosityPaS}</td>
+        <td class="${STATUS_CLASS[st]}" style="white-space:nowrap">${STATUS_INFO[st].label}</td><td class="muted">${esc(r.res.reasons.length ? r.res.reasons.join(' · ') : STATUS_INFO[st].action)}</td></tr>`; }).join('')}</tbody>
+    </table></div>
+    <p class="muted" style="margin:0">판정 순서: 폐기(기한 초과 · 재혼합 한도 초과 · 점도 상한 초과) → 재혼합 필요(마지막 혼합 후 ≥ 재혼합 주기 ${f1(remixH)} h) → 기한 임박(남은 시간 &lt; ${state.rules.warnH} h) → 사용 가능. 재혼합은 침강만 되돌리고 사용 기한은 되돌리지 않습니다.</p>
+  </section>
+  <section class="card" aria-label="배합량 시뮬레이터">
+    <div class="head"><h2>배합량 시뮬레이터 · 필요한 만큼만 만들기</h2><span class="muted">사용 가능 시간 ${f1(life.hours)} h = min(사용 기한 ${f1(workLife)} h @ ${state.plan.workTempC} ℃, 재혼합 주기 ${f1(remixH)} h × (허용 ${state.rules.maxRemix}회 + 1)) · <strong class="bad">제약: ${life.limitBy === 'remix' ? '재혼합 허용 횟수(침강)' : '사용 기한(경화 진행)'}</strong></span></div>
+    <p class="muted mono" style="margin:0">한 배합 사용 시간[h] = min(배합량[kg] ÷ 소비 속도[kg/h], 사용 가능 시간[h]) · 폐기량[kg/회] = 배합량 − 사용 시간 × 소비 속도 · 권장 배합량[kg] = 소비 속도 × 사용 가능 시간 × 0.8</p>
+    <div class="scroll"><table><thead><tr><th>항목</th><th>현재 (${state.plan.batchKg} kg/회)</th><th>권장 (${recKg.toFixed(2)} kg/회)</th><th>단위</th></tr></thead><tbody>
+      ${out('배합 횟수', cur.batches, rec.batches, '회/월')}
+      ${out('폐기량', cur.wastePerMonthKg, rec.wastePerMonthKg, 'kg/월', (x) => x.toFixed(2))}
+      ${out('폐기율', cur.wasteRate * 100, rec.wasteRate * 100, '%')}
+      ${out('폐기량 소켓 환산', cur.wasteSocketsPerMonth, rec.wasteSocketsPerMonth, '개/월', int)}
+      ${out('배합 시간', cur.mixMinPerMonth / 60, rec.mixMinPerMonth / 60, 'h/월')}
+      ${out('재혼합 시간', cur.remixMinPerMonth / 60, rec.remixMinPerMonth / 60, 'h/월')}
+    </tbody></table></div>
+    <div class="scroll"><div style="min-width:640px">${lossChart(plan, recKg)}</div></div>
+    <p class="muted" style="margin:0">배합량을 줄이면 기한 초과 폐기는 사라지지만 배합 횟수와 시간이 늘어납니다. 폐기가 0이 되기 시작하는 배합량(소비 속도 × 사용 가능 시간)에 안전계수 0.8을 곱한 값을 권장값으로 둡니다. 사용 가능 시간은 사용 기한과 재혼합 허용 횟수 중 짧은 쪽이 정합니다. 소켓 환산 = 폐기량 ÷ 소켓 1개당 사용량.</p>
+  </section>`;
+
+  $main.innerHTML = `
+  ${header('배합 관리 · 사용 기한과 침강')}
+  <section class="card" aria-label="기준값">
+    <div class="head"><h2>기준값</h2><span class="muted">모두 가정값입니다. 실제 재료의 점도·반응 데이터(레오미터, DSC)로 바꿔야 합니다.</span></div>
+    <p class="muted mono" style="margin:0">사용 기한[h] = 25 ℃ 기한 × Q10^((25 − T[℃]) ÷ 10) · 침강 속도 v = 2 · Δρ · g · r² ÷ (9 · μ) × (1 − φ)^4.65 · 재혼합 주기[h] = 허용 침강 거리[mm] ÷ v[mm/h]</p>
+    <div class="head">${mixInputs('rules')}</div>
+    <div class="head">${mixInputs('settle')}</div>
+    <div class="head">${mixInputs('plan')}<button type="button" class="btn ghost" id="mixReset">기본값으로</button></div>
+  </section>
+  ${body}`;
+  $main.querySelectorAll('input[data-g]').forEach((el) => el.addEventListener('change', () => {
+    const v = Number(el.value);
+    state[el.dataset.g][el.dataset.k] = el.dataset.pct === '1' ? v / 100 : v;
+    render();
+  }));
+  $main.querySelector('#mixReset').addEventListener('click', () => { state.rules = { ...DEFAULT_RULES }; state.settle = { ...DEFAULT_SETTLE }; state.plan = { ...DEFAULT_PLAN }; render(); });
+}
+
 function render() {
   $tip.hidden = true;
-  ({ overview: renderOverview, pinmap: renderPinmap, trace: renderTrace, capa: renderCapa })[state.tab]();
+  ({ overview: renderOverview, pinmap: renderPinmap, trace: renderTrace, capa: renderCapa, mix: renderMix })[state.tab]();
 }
 
 let resizeTimer;
