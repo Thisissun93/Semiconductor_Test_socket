@@ -1,0 +1,99 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { potLifeAt, consumedFraction, settlingMmPerH, remixIntervalH, evaluateBatch, fifoOrder, batchLoss, recommendedBatchKg, DEFAULT_RULES, DEFAULT_SETTLE, DEFAULT_PLAN } from '../src/potlife.js';
+import { MIX_BATCHES } from '../src/data.js';
+
+const close = (a, b, tol = 1e-9) => assert.ok(Math.abs(a - b) <= tol, `${a} ≠ ${b}`);
+
+test('사용 기한: 10 ℃ 낮을 때마다 Q10배 길어진다', () => {
+  close(potLifeAt(25, 24), 24);
+  close(potLifeAt(5, 24), 96);
+  close(potLifeAt(35, 24), 12);
+  close(potLifeAt(15, 24, 3), 72);
+  assert.throws(() => potLifeAt(120, 24), /온도/);
+  assert.throws(() => potLifeAt(25, 0), /사용 기한/);
+  assert.throws(() => potLifeAt(25, 24, 1), /Q10/);
+});
+
+test('누적 소모율: 구간별 (시간 ÷ 그 온도 기한)의 합', () => {
+  close(consumedFraction([{ h: 12, tempC: 25 }], 24), 0.5);
+  close(consumedFraction([{ h: 6, tempC: 25 }, { h: 48, tempC: 5 }], 24), 0.25 + 0.5);
+  assert.throws(() => consumedFraction([], 24));
+  assert.throws(() => consumedFraction([{ h: -1, tempC: 25 }], 24), /0 이상/);
+});
+
+test('침강 속도: 스토크스 식 손계산과 일치하고, 입자가 많으면 느려진다', () => {
+  // r = 10 μm, Δρ = 7,800 kg/m³, μ = 30 Pa·s → v = 2·7800·9.81·1e-10 / 270 m/s
+  const stokes = ((2 * 7800 * 9.81 * 1e-10) / 270) * 1000 * 3600;
+  close(settlingMmPerH({ diameterUm: 20, particleDensity: 8.9, fluidDensity: 1.1, viscosityPaS: 30 }), stokes, 1e-12);
+  const hindered = settlingMmPerH({ ...DEFAULT_SETTLE });
+  close(hindered, stokes * 0.9 ** 4.65, 1e-12);
+  assert.ok(settlingMmPerH({ ...DEFAULT_SETTLE, diameterUm: 40 }) > hindered * 3.9, '지름 2배 → 약 4배');
+  assert.equal(settlingMmPerH({ ...DEFAULT_SETTLE, particleDensity: 1.0 }), 0, '입자가 더 가벼우면 가라앉지 않음');
+  assert.throws(() => settlingMmPerH({ ...DEFAULT_SETTLE, viscosityPaS: 0 }), /점도/);
+  assert.throws(() => settlingMmPerH({ ...DEFAULT_SETTLE, volumeFraction: 0.7 }), /부피비/);
+});
+
+test('재혼합 주기 = 허용 침강 거리 ÷ 침강 속도', () => {
+  close(remixIntervalH(0.1, 0.2), 2);
+  assert.equal(remixIntervalH(0, 0.2), Infinity);
+  assert.throws(() => remixIntervalH(0.1, 0), /허용 침강/);
+});
+
+test('LOT 판정: 폐기 사유가 재혼합·기한 임박보다 우선', () => {
+  const rules = { ...DEFAULT_RULES, remixEveryH: 2 };
+  const base = { segments: [{ h: 6, tempC: 25 }], sinceMixH: 0.5, remixCount: 0, viscosityPaS: 30 };
+  assert.equal(evaluateBatch(base, rules).status, 'ok');
+  close(evaluateBatch(base, rules).remainH, 18);
+  assert.equal(evaluateBatch({ ...base, sinceMixH: 2 }, rules).status, 'remix');
+  assert.equal(evaluateBatch({ ...base, segments: [{ h: 21, tempC: 25 }] }, rules).status, 'soon');
+  const over = evaluateBatch({ ...base, segments: [{ h: 30, tempC: 25 }], sinceMixH: 3, remixCount: 3, viscosityPaS: 70 }, rules);
+  assert.equal(over.status, 'discard');
+  assert.equal(over.reasons.length, 3);
+  assert.equal(over.remainH, 0);
+  // 남은 시간은 현재(마지막 구간) 온도 기준: 냉장 중이면 4배 길게 남는다.
+  close(evaluateBatch({ ...base, segments: [{ h: 6, tempC: 25 }, { h: 0, tempC: 5 }] }, rules).remainH, 72);
+});
+
+test('선입선출: 폐기 대상은 뒤로, 나머지는 배합 시각 순', () => {
+  const rows = [
+    { mixedAt: '12-08 10:00', res: { status: 'ok' } },
+    { mixedAt: '12-07 10:00', res: { status: 'discard' } },
+    { mixedAt: '12-07 12:00', res: { status: 'remix' } },
+  ];
+  assert.deepEqual(fifoOrder(rows).map((r) => r.mixedAt), ['12-07 12:00', '12-08 10:00', '12-07 10:00']);
+});
+
+test('배합량 Loss: 기한 안에 다 쓰면 폐기 0, 넘치면 남은 양이 폐기', () => {
+  const p = { ...DEFAULT_PLAN, potLifeH: 24, remixEveryH: Infinity };
+  const big = batchLoss(p); // 5 kg, 0.15 kg/h × 24 h = 3.6 kg 사용
+  close(big.usedKg, 3.6, 1e-12);
+  close(big.wasteKg, 1.4, 1e-12);
+  close(big.wasteRate, 0.28, 1e-12);
+  close(big.batches, 25, 1e-9); // 600 h × 0.15 kg/h ÷ 3.6 kg
+  close(big.wastePerMonthKg, 35, 1e-9);
+  close(big.wasteSocketsPerMonth, (35 * 1000) / 2.4, 1e-6);
+  assert.equal(big.remixPerBatch, 0);
+  const rec = recommendedBatchKg(0.15, 24);
+  close(rec, 2.88, 1e-12);
+  const small = batchLoss({ ...p, batchKg: rec });
+  assert.equal(small.wasteKg, 0, '부동소수 오차로 폐기량이 생기면 안 됨');
+  assert.ok(small.mixMinPerMonth > big.mixMinPerMonth, '작게 나누면 배합 횟수(시간)는 늘어난다');
+  // 24 h 동안 1.6 h마다 재혼합: 24 ÷ 1.6 = 15구간, 첫 구간은 배합 직후라 재혼합 14회.
+  assert.equal(batchLoss({ ...p, remixEveryH: 1.6 }).remixPerBatch, 14);
+});
+
+test('배합량 Loss 입력 검증', () => {
+  const p = { ...DEFAULT_PLAN, potLifeH: 24, remixEveryH: 2 };
+  assert.throws(() => batchLoss({ ...p, batchKg: 0 }), /배합량/);
+  assert.throws(() => batchLoss({ ...p, useKgPerH: 0 }), /소비 속도/);
+  assert.throws(() => batchLoss({ ...p, gramPerSocket: 0 }), /사용량/);
+  assert.throws(() => batchLoss({ ...p, remixEveryH: 0 }), /재혼합 주기/);
+  assert.throws(() => recommendedBatchKg(1, 1, 1.2), /안전계수/);
+});
+
+test('합성 배합 LOT: 판정 4종이 모두 나타난다', () => {
+  const rules = { ...DEFAULT_RULES, remixEveryH: remixIntervalH(settlingMmPerH(DEFAULT_SETTLE), DEFAULT_SETTLE.allowMm) };
+  const got = new Set(MIX_BATCHES.map((b) => evaluateBatch(b, rules).status));
+  assert.deepEqual([...got].sort(), ['discard', 'ok', 'remix', 'soon']);
+});
