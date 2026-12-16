@@ -73,3 +73,17 @@ svg text { font-family: inherit; }
   .main { padding: 18px 14px; }
   .controls { margin-left: 0; }
 }
+.notice { border-color: #fdba8c; background: var(--warn-bg); }
+.wgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.wgroup { display: flex; flex-direction: column; gap: 6px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; }
+.wgroup strong { font-size: 13px; }
+.wgroup label.f { justify-content: space-between; }
+.summary { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 8px; font-size: 14px; line-height: 1.6; }
+.vline { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--ink); }
+.wbar { position: relative; overflow: visible; }
+.wbar > div { border-radius: 6px; }
+@media print {
+  .side, .controls, .seg, #toPinmap, .wgrid, [aria-label="입력"] { display: none !important; }
+  .main { padding: 0; }
+  .card { break-inside: avoid; border-color: #cbd5e1; }
+}
