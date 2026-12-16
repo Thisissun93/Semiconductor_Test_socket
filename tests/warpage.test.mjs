@@ -122,3 +122,22 @@ test('입력 점검: 범위·핀 수·과압 한계·보정 기준', () => {
   assert.ok(validateWarpInput({ ...DEFAULT_WARP, calBasis: 'x' }).length > 0);
   assert.ok(validateWarpInput({ ...DEFAULT_WARP, modCols: 12, widthMm: 10, lengthMm: 10, pitchMm: 1 }).some((e) => e.includes('모듈 개수')));
 });
+
+test('리뷰 반영: 모듈 수·패키지 수는 정수, 행 수는 볼 이름 한계 이내', () => {
+  assert.ok(validateWarpInput({ ...DEFAULT_WARP, modCols: 6.1 }).some((e) => e.includes('정수')));
+  assert.ok(validateWarpInput({ ...DEFAULT_WARP, packages: 50.5 }).some((e) => e.includes('정수')));
+  assert.ok(validateWarpInput({ ...DEFAULT_WARP, widthMm: 60, lengthMm: 180, pitchMm: 0.3 }).some((e) => e.includes('행 수')));
+});
+
+test('리뷰 반영: 휨이 없어도 기준을 못 지키면 평탄 모양 허용 휨 = 0', () => {
+  assert.equal(allowableWarpUm({ shape: 'flat', rows: 11, cols: 11, modRows: 1, modCols: 1, strokeMm: 0.1, maxCompMm: 0.4 }), 0);
+});
+
+test('리뷰 반영: 보정 단위 반올림이 있어도 돌려준 허용 휨은 실제로 통과', () => {
+  const p = { shape: 'edge', rows: 6, cols: 6, modRows: 2, modCols: 3, stepUm: 10, strokeMm: 0.2, maxCompMm: 0.23 };
+  const w = allowableWarpUm(p);
+  const g = gapMap('edge', w, 6, 6);
+  const ev = evaluateSocket({ testGap: g, offsets: moduleOffsets(g, 2, 3, 10), modRows: 2, modCols: 3, strokeMm: 0.2, maxCompMm: 0.23, noisePct: 0 });
+  assert.ok(ev.stats.sMin >= minStrokeFor(SPEC.internal) - 1e-12, `${w} µm에서 덜 눌린 핀 발생`);
+  assert.equal(ev.stats.overComp, 0);
+});

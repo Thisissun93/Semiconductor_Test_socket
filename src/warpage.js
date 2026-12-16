@@ -9,6 +9,7 @@
 // 이렇게 하면 모듈 안 잔여 틈이 ±(모듈 안 범위 ÷ 2)로 가장 작아진다. 일체형 = 1 × 1 모듈.
 // 높이 설정을 보정 기준 휨으로 정하고 시험 조건 휨으로 평가하므로, 온도에 따라 휨 모양이 바뀌면 보정이 어긋난다.
 import { MODEL, SPEC, cresAtStroke, rng } from './data.js';
+import { MAX_ROWS } from './pinmap.js';
 
 export const SHAPE_INFO = {
   edge: { label: '가장자리가 뜸', note: '가운데가 먼저 닿고 가장자리가 덜 눌림' },
@@ -52,12 +53,16 @@ export function validateWarpInput(p) {
   inRange(p.strokeMm, LIMITS.strokeMm, '스트로크', 'mm');
   inRange(p.cvPct, LIMITS.cvPct, '패키지 간 휨 산포', '%');
   inRange(p.packages, LIMITS.packages, '모의 패키지 수', '개');
+  for (const [k, name] of [['modCols', '모듈 가로 개수'], ['modRows', '모듈 세로 개수'], ['packages', '모의 패키지 수']]) {
+    if (Number.isFinite(p[k]) && !Number.isInteger(p[k])) e.push(`${name}는 정수여야 합니다.`);
+  }
   if (!(p.maxCompMm > p.strokeMm)) e.push('과압 한계[mm]는 스트로크[mm]보다 커야 합니다.');
   for (const k of ['roomShape', 'testShape']) if (!SHAPE_INFO[p[k]]) e.push(`알 수 없는 휨 모양: ${p[k]}`);
   if (!e.length) {
     const { rows, cols } = pinGrid(p);
     if (rows < 6 || cols < 6) e.push('핀 배열이 6 × 6 이상이어야 합니다(패키지 크기 ÷ 볼 피치).');
     if (rows * cols > LIMITS.maxPins) e.push(`핀 수가 ${LIMITS.maxPins.toLocaleString('ko-KR')}개를 넘습니다. 볼 피치를 키워 주세요.`);
+    if (rows > MAX_ROWS) e.push(`핀 행 수가 ${MAX_ROWS}줄(볼 이름 A~YY)을 넘습니다. 세로 크기를 줄이거나 볼 피치를 키워 주세요.`);
     if (p.modRows > rows || p.modCols > cols) e.push('모듈 개수가 핀 줄 수보다 많습니다.');
   }
   return e;
@@ -164,7 +169,6 @@ export function evaluateSocket({ testGap, offsets, modRows, modCols, strokeMm, m
 // 허용 휨[µm]: 보정 기준과 시험 조건의 휨이 같다고 둘 때(보정이 맞는 최선의 경우),
 // 산포 없이 모든 핀이 '내부 기준 이하 CRES'와 '과압 한계 이하 압축량'을 함께 지키는 가장 큰 휨 크기.
 export function allowableWarpUm({ shape, rows, cols, modRows, modCols, stepUm = 0, strokeMm, maxCompMm, limitMohm = SPEC.internal, hiUm = LIMITS.warpUm[1] }) {
-  if (shape === 'flat') return Infinity;
   const sNeed = minStrokeFor(limitMohm);
   const unit = gapMap(shape, 1, rows, cols);
   const ok = (w) => {
@@ -176,7 +180,7 @@ export function allowableWarpUm({ shape, rows, cols, modRows, modCols, stepUm = 
     }
     return true;
   };
-  if (!ok(0)) return 0;
+  if (!ok(0)) return 0; // 휨이 없어도 기준을 못 지키면 허용 휨 0 (평탄 모양 포함)
   if (ok(hiUm)) return Infinity;
   // 이분 탐색(1 µm 이하까지). 보정 단위가 있으면 반올림 때문에 경계가 단위[µm] 안에서 흔들릴 수 있다.
   let lo = 0;
@@ -185,7 +189,11 @@ export function allowableWarpUm({ shape, rows, cols, modRows, modCols, stepUm = 
     const mid = (lo + hi) / 2;
     if (ok(mid)) lo = mid; else hi = mid;
   }
-  return Math.floor(lo);
+  // 보정 단위 반올림 때문에 판정이 휨 크기에 대해 단조롭지 않을 수 있다.
+  // 돌려주는 정수 값은 반드시 다시 확인하고, 실패하면 통과하는 값까지 내려간다.
+  let w = Math.floor(lo);
+  while (w > 0 && !ok(w)) w--;
+  return w;
 }
 
 // 1차 합격률: 시험 조건 휨 크기가 패키지마다 산포(cvPct)를 가질 때, 모든 핀 CRES ≤ USL인 패키지 비율.
