@@ -962,12 +962,18 @@ function renderSeq() {
       if (errs.length) lines.push(`${st.step} ${st.action}: ${errs.join(' ')}`); else add.push({ ...r, id: recordId(r) });
     }
     if (!add.length && !lines.length) lines.push('개선 후 시간[s]과 조치 내용을 넣은 행이 없습니다.');
+    // 같은 입력을 다시 저장하면 내용 기반 id가 같으므로, 이미 있는 기록은 건너뛴다.
+    const have = new Set(state.kb.map((r) => r.id));
+    const uniq = add.filter((r) => !have.has(r.id) && have.add(r.id));
+    const dupNote = uniq.length < add.length ? [`이미 저장된 기록 ${add.length - uniq.length}건은 건너뛰었습니다.`] : [];
+    add.splice(0, add.length, ...uniq);
+    if (!uniq.length && !lines.length) lines.push('저장할 새 기록이 없습니다.');
     const room = MAX_RECORDS - state.kb.length;
     if (add.length > room) { lines.push(`기록은 ${int(MAX_RECORDS)}건까지 저장합니다. ${add.length - Math.max(0, room)}건은 저장하지 않았습니다. JSON으로 내보낸 뒤 정리해 주세요.`); add.length = Math.max(0, room); }
     state.kb.push(...add);
     if (add.length) state.kbVersion++;
     const saved = add.length ? saveKb() : true;
-    state.seqMsg = { ok: !lines.length, lines: [...(add.length ? [`${add.length}건을 개선 기록에 저장했습니다${saved ? '' : ' (브라우저 저장소를 쓸 수 없어 이 화면에서만 유지)'}.`] : []), ...lines] };
+    state.seqMsg = { ok: !lines.length && saved, lines: [...(add.length ? [`${add.length}건을 개선 기록에 저장했습니다${saved ? '' : ' — 브라우저 저장소에 쓰지 못해 새로고침하면 사라집니다. JSON으로 내보내 두세요'}.`] : []), ...dupNote, ...lines] };
     render();
   });
   $main.querySelector('#toLine').addEventListener('click', () => {
@@ -994,11 +1000,12 @@ function renderSeq() {
     const room = Math.max(0, MAX_RECORDS - state.kb.length);
     const take = fresh.slice(0, room);
     state.kb.push(...take);
-    if (take.length) { state.kbVersion++; saveKb(); }
+    let saved = true;
+    if (take.length) { state.kbVersion++; saved = saveKb(); }
     const over = fresh.length - take.length;
-    state.seqMsg = { ok: !p.errors.length && !over, lines: [`${take.length}건 추가 (이미 있는 기록 ${p.records.length - fresh.length}건 건너뜀)`, ...(over ? [`기록은 ${int(MAX_RECORDS)}건까지라 ${over}건은 넣지 않았습니다.`] : []), ...p.errors.slice(0, 8)] };
+    state.seqMsg = { ok: !p.errors.length && !over && saved, lines: [`${take.length}건 추가 (이미 있는 기록 ${p.records.length - fresh.length}건 건너뜀)`, ...(saved ? [] : ['브라우저 저장소에 쓰지 못해 새로고침하면 사라집니다. 필요하면 JSON으로 다시 내보내 두세요.']), ...(over ? [`기록은 ${int(MAX_RECORDS)}건까지라 ${over}건은 넣지 않았습니다.`] : []), ...p.errors.slice(0, 8)] };
     render();
-  }));
+  }, 16));
   $main.querySelector('#seqCsv').addEventListener('change', (e) => readText(e.target.files[0], (text, file) => {
     const p = parseSequenceCsv(text);
     if (p.errors.length) { state.seqMsg = { ok: false, lines: [`${file.name}: 등록하지 않았습니다.`, ...p.errors.slice(0, 8), ...(p.errors.length > 8 ? [`외 ${p.errors.length - 8}건`] : [])] }; render(); return; }
@@ -1020,9 +1027,10 @@ function renderSeq() {
   });
 }
 
-function readText(file, done) {
+// 기록 JSON 최대 크기: 2,000건 × (500자 × 3 byte × 4개 문자열 + 들여쓰기) ≈ 13 MB를 넘지 않으므로 16 MB까지 받는다.
+function readText(file, done, maxMb = 2) {
   if (!file) return;
-  if (file.size > 2 * 1024 * 1024) { state.seqMsg = { ok: false, lines: ['파일이 2 MB를 넘습니다.'] }; render(); return; }
+  if (file.size > maxMb * 1024 * 1024) { state.seqMsg = { ok: false, lines: [`파일이 ${maxMb} MB를 넘습니다.`] }; render(); return; }
   const reader = new FileReader();
   reader.onload = () => done(String(reader.result), file);
   reader.onerror = () => { state.seqMsg = { ok: false, lines: ['파일을 읽지 못했습니다.'] }; render(); };
