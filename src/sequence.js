@@ -1,0 +1,285 @@
+// 설비 동작 Sequence → 유닛 부하·사이클타임·병목, 개선 기록, 설계 단계 권고.
+//
+// 유닛 부하[s/개]   = 유닛 안 동작 시간 합[s] ÷ 유닛 수량[개]
+// 설비 CT[s/개]     = 유닛 부하[s/개]의 최댓값 (유닛들이 동시에 도는 인덱스 방식 가정)
+// 시간당 처리량[개/h] = 3600[s/h] ÷ 설비 CT[s/개]
+// 밸런스 효율[%]    = Σ 유닛 부하[s/개] ÷ (유닛 수[개] × 설비 CT[s/개])
+//
+// 설계 단계 권고는 LLM이 아니라 과거 개선 기록에서 이름이 비슷한 동작을 찾는 규칙 기반 검색이다.
+
+export const MAX_SEQ_ROWS = 300;
+export const MAX_RECORDS = 2000;
+export const NEAR_LOAD = 0.85; // 이 비율 이상이면 '병목 후보'
+
+// ---------- CSV ----------
+function splitCsvLine(line) {
+  const out = [];
+  let cur = '';
+  let q = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (q) {
+      if (ch === '"' && line[i + 1] === '"') { cur += '"'; i++; } else if (ch === '"') q = false; else cur += ch;
+    } else if (ch === '"') q = true;
+    else if (ch === ',') { out.push(cur); cur = ''; } else cur += ch;
+  }
+  out.push(cur);
+  return out.map((s) => s.trim());
+}
+
+// 머리글: step,unit,action,time_s (필수) · qty,x_pct,y_pct (선택)
+export function parseSequenceCsv(text) {
+  const errors = [];
+  const lines = String(text).replace(/^﻿/, '').split(/\r?\n/);
+  const head = splitCsvLine(lines[0] || '').map((h) => h.toLowerCase());
+  const col = (name) => head.indexOf(name);
+  for (const need of ['step', 'unit', 'action', 'time_s']) if (col(need) < 0) errors.push(`머리글에 ${need} 열이 없습니다. (필수: step,unit,action,time_s · 선택: qty,x_pct,y_pct)`);
+  if (errors.length) return { steps: [], errors };
+  const steps = [];
+  const seen = new Set();
+  const unitQty = new Map();
+  for (let i = 1; i < lines.length; i++) {
+    if (!lines[i].trim()) continue;
+    const n = i + 1;
+    if (steps.length >= MAX_SEQ_ROWS) { errors.push(`동작은 ${MAX_SEQ_ROWS}개까지만 읽습니다. ${n}행부터 무시했습니다.`); break; }
+    const f = splitCsvLine(lines[i]);
+    const get = (name) => (col(name) >= 0 ? (f[col(name)] ?? '') : '');
+    const step = get('step');
+    const unit = get('unit');
+    const action = get('action');
+    const timeS = Number(get('time_s'));
+    const rowErr = [];
+    if (!step) rowErr.push('step이 비어 있습니다');
+    else if (seen.has(step)) rowErr.push(`step '${step}'이 중복입니다`);
+    if (!unit) rowErr.push('unit이 비어 있습니다');
+    if (!action) rowErr.push('action이 비어 있습니다');
+    if ([step, unit, action].some((s) => s.length > 60)) rowErr.push('이름은 60자 이하여야 합니다');
+    if (!(Number.isFinite(timeS) && timeS > 0 && timeS <= 3600)) rowErr.push('time_s[s]는 0 초과 3600 이하 숫자여야 합니다');
+    let qty = 1;
+    if (get('qty') !== '') {
+      qty = Number(get('qty'));
+      if (!(Number.isInteger(qty) && qty >= 1 && qty <= 20)) rowErr.push('qty[개]는 1~20 정수여야 합니다');
+      else if (unit && unitQty.has(unit) && unitQty.get(unit) !== qty) rowErr.push(`같은 unit '${unit}'의 qty가 행마다 다릅니다`);
+    } else if (unit && unitQty.has(unit)) qty = unitQty.get(unit);
+    let x = null;
+    let y = null;
+    const xs = get('x_pct');
+    const ys = get('y_pct');
+    if (xs !== '' || ys !== '') {
+      const xv = Number(xs);
+      const yv = Number(ys);
+      if (xs === '' || ys === '') rowErr.push('x_pct·y_pct는 둘 다 넣거나 둘 다 비워야 합니다');
+      else if (!(Number.isFinite(xv) && Number.isFinite(yv) && xv >= 0 && xv <= 100 && yv >= 0 && yv <= 100)) rowErr.push('x_pct·y_pct는 둘 다 0~100이어야 합니다');
+      else { x = xv; y = yv; }
+    }
+    if (rowErr.length) { errors.push(`${n}행: ${rowErr.join(', ')}`); continue; }
+    seen.add(step);
+    if (!unitQty.has(unit)) unitQty.set(unit, qty);
+    steps.push({ step, unit, action, timeS, qty, x, y });
+  }
+  if (!steps.length && !errors.length) errors.push('동작 행이 없습니다.');
+  return { steps, errors };
+}
+
+// ---------- 분석 ----------
+// overrides: { [step]: 개선 후 시간[s] }
+export function analyzeSequence(steps, overrides = {}) {
+  if (!steps.length) throw new Error('동작이 하나 이상 필요합니다.');
+  const units = [];
+  const byName = new Map();
+  for (const s of steps) {
+    const t = Object.prototype.hasOwnProperty.call(overrides, s.step) ? overrides[s.step] : s.timeS;
+    if (!(Number.isFinite(t) && t > 0)) throw new Error(`${s.step}: 시간[s]은 0보다 커야 합니다.`);
+    let u = byName.get(s.unit);
+    if (!u) { u = { unit: s.unit, qty: s.qty || 1, rawS: 0, steps: [] }; byName.set(s.unit, u); units.push(u); }
+    u.rawS += t;
+    u.steps.push({ ...s, timeS: t, designS: s.timeS });
+  }
+  for (const u of units) u.loadS = u.rawS / u.qty;
+  const bn = units.reduce((a, b) => (b.loadS > a.loadS ? b : a));
+  const ctS = bn.loadS;
+  for (const u of units) {
+    u.load = u.loadS / ctS;
+    u.status = u === bn ? 'bottleneck' : u.load >= NEAR_LOAD ? 'near' : 'ok';
+  }
+  const bnStep = bn.steps.reduce((a, b) => (b.timeS > a.timeS ? b : a));
+  return {
+    units, ctS, uph: 3600 / ctS, bottleneck: bn.unit, bottleneckStep: bnStep.step,
+    balance: units.reduce((a, u) => a + u.loadS, 0) / (units.length * ctS),
+  };
+}
+
+export function improvementEffect(steps, overrides) {
+  const before = analyzeSequence(steps);
+  const after = analyzeSequence(steps, overrides);
+  return {
+    before, after,
+    ctDeltaS: after.ctS - before.ctS,
+    uphDeltaPct: (after.uph / before.uph - 1) * 100,
+    bottleneckMoved: before.bottleneck !== after.bottleneck,
+  };
+}
+
+// ---------- 이름 유사도 ----------
+// 같은 동작을 부르는 말이 현장마다 달라서(Align·얼라인·정렬) 작은 동의어 묶음을 둔다.
+export const SYNONYMS = {
+  align: ['align', '얼라인', '정렬', '위치보정', 'prealign', '프리얼라인'],
+  vision: ['vision', '비전', '영상', '카메라', 'inspection camera'],
+  pickup: ['pickup', 'pick', '픽업', '흡착', '집기'],
+  putdown: ['putdown', 'place', '안착', '풋다운', '내려놓기', '놓기'],
+  cres: ['cres', '접촉저항', '저항측정', '저항검사'],
+  continuity: ['도통', 'continuity', 'openshort', '단선', '단락'],
+  teaching: ['teaching', '티칭'],
+  transfer: ['transfer', '이송', '반송', 'index', '인덱스'],
+  clean: ['clean', '세정', '클리닝', 'blow', '에어블로'],
+  press: ['press', '프레스', '가압', '누름'],
+};
+
+export function normalizeName(s) {
+  return String(s).normalize('NFKC').toLowerCase().replace(/[\s\-_().·/]+/g, '');
+}
+
+export function canonicalTags(s) {
+  const n = normalizeName(s);
+  return Object.entries(SYNONYMS).filter(([, words]) => words.some((w) => n.includes(normalizeName(w)))).map(([k]) => k);
+}
+
+function bigrams(s) {
+  const out = new Set();
+  for (let i = 0; i < s.length - 1; i++) out.add(s.slice(i, i + 2));
+  return out;
+}
+
+// 0~1. 정규화 이름이 같으면 1, 동의어 묶음이 겹치면 0.9, 아니면 글자 2개 묶음 Dice 계수.
+export function nameSimilarity(a, b) {
+  const na = normalizeName(a);
+  const nb = normalizeName(b);
+  if (!na || !nb) return 0;
+  if (na === nb) return 1;
+  const ta = canonicalTags(a);
+  const tb = canonicalTags(b);
+  if (ta.some((t) => tb.includes(t))) return 0.9;
+  const ba = bigrams(na);
+  const bb = bigrams(nb);
+  if (!ba.size || !bb.size) return 0;
+  let inter = 0;
+  for (const g of ba) if (bb.has(g)) inter++;
+  return (2 * inter) / (ba.size + bb.size);
+}
+
+// ---------- 개선 기록 ----------
+const STR_MAX = 500;
+export function validateRecord(r) {
+  const e = [];
+  if (!r || typeof r !== 'object') return ['기록 형식이 아닙니다.'];
+  for (const k of ['equipment', 'unit', 'action', 'note']) {
+    if (typeof r[k] !== 'string' || !r[k].trim()) e.push(`${k}가 비어 있습니다.`);
+    else if (r[k].length > STR_MAX) e.push(`${k}는 ${STR_MAX}자 이하여야 합니다.`);
+  }
+  if (typeof r.note === 'string' && r.note.trim().length > 0 && r.note.trim().length < 5) e.push('조치 내용은 5자 이상 적어 주세요.');
+  if (!(Number.isFinite(r.beforeS) && r.beforeS > 0)) e.push('개선 전 시간[s]은 0보다 커야 합니다.');
+  if (!(Number.isFinite(r.afterS) && r.afterS > 0)) e.push('개선 후 시간[s]은 0보다 커야 합니다.');
+  if (typeof r.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(r.date)) e.push('날짜는 YYYY-MM-DD 형식이어야 합니다.');
+  return e;
+}
+
+export function parseKnowledge(text) {
+  let data;
+  try { data = JSON.parse(text); } catch { return { records: [], errors: ['JSON 형식이 아닙니다.'] }; }
+  const arr = Array.isArray(data) ? data : data?.records;
+  if (!Array.isArray(arr)) return { records: [], errors: ['records 배열이 없습니다.'] };
+  if (arr.length > MAX_RECORDS) return { records: [], errors: [`기록은 ${MAX_RECORDS}건까지 불러올 수 있습니다.`] };
+  const errors = [];
+  const records = [];
+  arr.forEach((r, i) => {
+    const e = validateRecord(r);
+    if (e.length) errors.push(`${i + 1}번째 기록: ${e.join(' ')}`);
+    else records.push({ id: String(r.id || `R${i + 1}`).slice(0, 40), equipment: r.equipment.trim(), unit: r.unit.trim(), action: r.action.trim(), beforeS: r.beforeS, afterS: r.afterS, note: r.note.trim(), date: r.date, synthetic: r.synthetic === true });
+  });
+  return { records, errors };
+}
+
+// ---------- 설계 단계 권고 ----------
+// 동작마다 과거 기록을 찾는다: 점수 = 0.75 × 동작 이름 유사도 + 0.25 × 유닛 이름 유사도 (동작 유사도 0.5 미만은 제외)
+// 등급: 개선 필요 = 병목·병목 후보 유닛의 동작 + 과거 기록 있음 / 병목 후보(기록 없음) = 병목 유닛의 가장 긴 동작 / 참고 = 기록만 있음
+export function recommend(steps, records, { minAction = 0.5, top = 3 } = {}) {
+  const an = analyzeSequence(steps);
+  const unitOf = new Map(an.units.map((u) => [u.unit, u]));
+  const items = [];
+  for (const s of steps) {
+    const u = unitOf.get(s.unit);
+    const matches = records
+      .map((r) => ({ r, act: nameSimilarity(s.action, r.action), un: nameSimilarity(s.unit, r.unit) }))
+      .filter((m) => m.act >= minAction)
+      .map((m) => ({ ...m, score: 0.75 * m.act + 0.25 * m.un }))
+      .sort((a, b) => b.score - a.score || a.r.afterS / a.r.beforeS - b.r.afterS / b.r.beforeS)
+      .slice(0, top);
+    const hot = u.status !== 'ok';
+    let level = null;
+    if (hot && matches.length) level = 'need';
+    else if (s.step === an.bottleneckStep) level = 'watch';
+    else if (matches.length) level = 'info';
+    if (!level) continue;
+    const best = matches[0];
+    const estS = best ? s.timeS * Math.min(1, best.r.afterS / best.r.beforeS) : null;
+    items.push({ step: s.step, unit: s.unit, action: s.action, timeS: s.timeS, unitLoad: u.load, unitStatus: u.status, level, matches, estS });
+  }
+  const order = { need: 0, watch: 1, info: 2 };
+  items.sort((a, b) => order[a.level] - order[b.level] || b.unitLoad - a.unitLoad || b.timeS - a.timeS);
+  // '개선 필요' 동작을 모두 과거 개선 비율만큼 줄였을 때의 예상 CT
+  const ov = {};
+  for (const it of items) if (it.level === 'need' && it.estS) ov[it.step] = it.estS;
+  const expected = Object.keys(ov).length ? analyzeSequence(steps, ov) : null;
+  return { analysis: an, items, expected };
+}
+
+const fmt = (x) => (Math.round(x * 10) / 10).toString();
+
+// 사내 LLM 등에 그대로 붙여 넣을 질문문. 숫자와 근거 기록을 함께 넘긴다.
+export function buildPrompt(equipName, steps, rec) {
+  const an = rec.analysis;
+  const lines = [
+    `설비 "${equipName}"의 설계 단계 동작 Sequence를 검토해 주세요.`,
+    `가정: 유닛들이 동시에 도는 인덱스 방식, 설비 CT[s/개] = 유닛 부하의 최댓값.`,
+    `현재 설비 CT ${fmt(an.ctS)} s/개, 시간당 처리량 ${fmt(an.uph)} 개/h, 병목 유닛 '${an.bottleneck}'.`,
+    '',
+    '[유닛별 부하]',
+    ...an.units.map((u) => `- ${u.unit} (수량 ${u.qty}개): ${u.steps.map((s) => `${s.action} ${fmt(s.timeS)} s`).join(' + ')} → 부하 ${fmt(u.loadS)} s/개 (${Math.round(u.load * 100)}%)`),
+    '',
+    '[과거 개선 기록 중 비슷한 동작]',
+  ];
+  const used = rec.items.filter((it) => it.matches.length);
+  if (!used.length) lines.push('- 없음');
+  for (const it of used) {
+    lines.push(`- ${it.unit} / ${it.action} ${fmt(it.timeS)} s:`);
+    for (const m of it.matches) lines.push(`  · ${m.r.equipment} ${m.r.unit}/${m.r.action} ${fmt(m.r.beforeS)} → ${fmt(m.r.afterS)} s (${m.r.date}) 조치: ${m.r.note}`);
+  }
+  lines.push('', '질문: 1) 설계 단계에서 먼저 바꿔야 할 동작과 이유 2) 과거 조치를 이 설비에 적용할 때의 위험 3) 조치 후 예상 CT[s/개]와 다음 병목 유닛. 기록에 없는 수치는 가정이라고 밝혀 주세요.');
+  return lines.join('\n');
+}
+
+// ---------- 예시(합성) ----------
+export const SAMPLE_SEQ_A = `step,unit,action,time_s,qty,x_pct,y_pct
+S1,이송 로봇,Pick-up,2,1,47,37
+S2,이송 로봇,Put-down,4,1,61,37
+S3,정렬,Align,11,1,75,37
+S4,비전,Vision,5,1,89,37
+S5,전기 검사,CRES 검사,7,1,75,62
+S6,전기 검사,도통 검사,3,1,89,62`;
+
+export const SAMPLE_SEQ_B = `step,unit,action,time_s,qty
+B1,핸들러,픽업,2.5,1
+B2,핸들러,안착,4.5,1
+B3,얼라인 스테이지,얼라인(비전 보정),10,1
+B4,검사 카메라,외관 비전,6,1
+B5,테스터,접촉저항 측정,8,1
+B6,테스터,도통 검사,3,1
+B7,언로더,분류 배출,3,1`;
+
+export const SAMPLE_RECORDS = [
+  { id: 'K1', equipment: '소켓 검사기 A-1(합성)', unit: '정렬', action: 'Align', beforeS: 11, afterS: 6, date: '2026-08-12', synthetic: true, note: '카메라 2회 촬영 후 보정 → 이송 중 프리얼라인 + 1회 촬영으로 변경, 보정 반복 상한 3회 → 1회' },
+  { id: 'K2', equipment: '소켓 검사기 A-1(합성)', unit: '이송 로봇', action: 'Put-down', beforeS: 4, afterS: 2.5, date: '2026-08-20', synthetic: true, note: 'Z축 고속→저속 전환 위치를 제품 상면 2 mm 위로 조정, 진공 해제 고정 대기 0.5 s → 진공 센서 확인 방식' },
+  { id: 'K3', equipment: '소켓 검사기 A-2(합성)', unit: '전기 검사', action: 'CRES 검사', beforeS: 9, afterS: 6, date: '2026-09-03', synthetic: true, note: '측정 채널 확장으로 2구역 동시 측정, 접촉 안정화 대기 1.0 s → 0.4 s(접촉저항 안정 시간 측정값 근거)' },
+  { id: 'K4', equipment: '소켓 검사기 A-2(합성)', unit: '비전', action: 'Vision', beforeS: 6, afterS: 4, date: '2026-09-15', synthetic: true, note: '조명 안정화 고정 대기 삭제, 노출 시간 최적화(밝기 판정 기준 재설정)' },
+  { id: 'K5', equipment: '소켓 검사기 A-1(합성)', unit: '이송 로봇', action: 'Pick-up', beforeS: 3, afterS: 2, date: '2026-10-02', synthetic: true, note: '흡착 패드 위치 티칭 재보정, 진공 도달 확인 센서 응답 시간 단축' },
+];

@@ -6,6 +6,7 @@ import { SPEC, MODEL, LOT_DEFS, TRACE, MIX_BATCHES, MATERIAL_LOTS, RECIPES, NOW,
 import { segmentsFromEvents, mixState, recipeTargets, inputCheck, traceSocketLot, batchForSocket, forwardTrace, commonality, inventory, hoursBetween } from './genealogy.js';
 import { potLifeAt, settlingMmPerH, remixIntervalH, usableLifeH, evaluateBatch, fifoOrder, batchLoss, recommendedBatchKg, STATUS_INFO, DEFAULT_RULES, DEFAULT_SETTLE, DEFAULT_PLAN } from './potlife.js';
 import { evaluate } from './trace.js';
+import { parseSequenceCsv, analyzeSequence, improvementEffect, validateRecord, parseKnowledge, recommend, buildPrompt, SAMPLE_SEQ_A, SAMPLE_SEQ_B, SAMPLE_RECORDS } from './sequence.js';
 import { SHAPE_INFO, MODULE_PRESETS, DEFAULT_WARP, LIMITS, validateWarpInput, pinGrid, compareSockets, allowableWarpUm, minStrokeFor, gapMap, moduleIndex } from './warpage.js';
 
 const $main = document.getElementById('main');
@@ -54,6 +55,17 @@ const state = {
   leadDays: { A: 14, B: 14, P: 21 },
   safetyDays: 7,
   warp: { ...DEFAULT_WARP },
+  capaView: 'line', // line | seq
+  equips: [
+    { id: 'A', name: '소켓 검사기 A(예시 · 운영 중)', steps: parseSequenceCsv(SAMPLE_SEQ_A).steps, drawing: null },
+    { id: 'B', name: '설계안 B(예시 · 신규 설비)', steps: parseSequenceCsv(SAMPLE_SEQ_B).steps, drawing: null },
+  ],
+  equipSel: 'A',
+  seqEdits: {}, // { [설비 id]: { [step]: { afterS, note } } }
+  kb: loadKb(),
+  placeStep: '',
+  seqMsg: null, // { ok, lines }
+  drawView: 'auto', // auto | image
   warpView: 'comp', // comp | cres
 };
 
@@ -426,6 +438,7 @@ function renderTrace() {
 
 // ---------- C. CAPA ----------
 function renderCapa() {
+  if (state.capaView === 'seq') { renderSeq(); return; }
   const errs = state.steps.flatMap(validateStep);
   if (!(state.hours > 0)) errs.push('월 가동 시간[h/월]은 0보다 커야 합니다.');
   if (!(state.demand >= 0)) errs.push('월 수요[개/월]는 0 이상이어야 합니다.');
@@ -457,7 +470,7 @@ function renderCapa() {
     </section>`;
   }
   $main.innerHTML = `
-  ${header('CAPA 시뮬레이터 · what-if')}
+  ${header('CAPA 시뮬레이터 · what-if', capaSeg())}
   <section class="card" aria-label="입력">
     <div class="head"><h2>입력값</h2><span class="muted">모든 값은 사용자가 넣는 가정값입니다. 실제 라인 값이 아닙니다.</span></div>
     <p class="muted mono" style="margin:0">월 처리능력[개/월] = 설비 대수[대] × 월 가동 시간[h/월] × 60[min/h] × 가동률[%] ÷ ( 사이클타임[min/개·대] × (1 + 재작업률[%]) )</p>
@@ -486,6 +499,16 @@ function renderCapa() {
   $main.querySelector('#hours').addEventListener('change', (e) => { state.hours = Number(e.target.value); render(); });
   $main.querySelector('#demand').addEventListener('change', (e) => { state.demand = Number(e.target.value); render(); });
   $main.querySelector('#reset').addEventListener('click', () => { state.steps = DEFAULT_STEPS.map((s) => ({ ...s })); state.hours = DEFAULT_HOURS; state.demand = DEFAULT_DEMAND; render(); });
+  bindCapaSeg();
+}
+
+function capaSeg() {
+  return `<div class="controls"><div class="seg" role="group" aria-label="CAPA 보기">
+    <button type="button" data-cv="line" aria-pressed="${state.capaView === 'line'}">라인 CAPA</button>
+    <button type="button" data-cv="seq" aria-pressed="${state.capaView === 'seq'}">설비 동작 분석</button></div></div>`;
+}
+function bindCapaSeg() {
+  $main.querySelectorAll('[data-cv]').forEach((b) => b.addEventListener('click', () => { state.capaView = b.dataset.cv; render(); }));
 }
 
 // ---------- D. 배합 관리 ----------
@@ -770,6 +793,237 @@ function renderMix() {
     render();
   }));
   $main.querySelector('#mixReset')?.addEventListener('click', () => { state.rules = { ...DEFAULT_RULES }; state.settle = { ...DEFAULT_SETTLE }; state.plan = { ...DEFAULT_PLAN }; render(); });
+}
+
+// ---------- C-2. 설비 동작 분석 ----------
+const KB_KEY = 'sts.kb.v1';
+function loadKb() {
+  try {
+    const raw = window.localStorage.getItem(KB_KEY);
+    if (raw) { const p = parseKnowledge(raw); if (p.records.length) return p.records; }
+  } catch { /* 저장소를 못 쓰는 환경이면 예시로 시작 */ }
+  return SAMPLE_RECORDS.map((r) => ({ ...r }));
+}
+function saveKb() {
+  try { window.localStorage.setItem(KB_KEY, JSON.stringify({ records: state.kb })); return true; } catch { return false; }
+}
+const sec = (x) => (Math.round(x * 10) / 10).toLocaleString('ko-KR');
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+const LEVEL = { need: ['개선 필요', 'bad'], watch: ['병목 후보 · 기록 없음', 'bad'], info: ['참고', 'muted'] };
+const STATUS = { bottleneck: '병목', near: '병목 후보', ok: '여유' };
+
+function curEquip() { return state.equips.find((e) => e.id === state.equipSel) || state.equips[0]; }
+function editsOf(eq) { return (state.seqEdits[eq.id] ||= {}); }
+function overridesOf(eq) {
+  const ov = {};
+  for (const [k, v] of Object.entries(editsOf(eq))) if (Number.isFinite(v.afterS) && v.afterS > 0) ov[k] = v.afterS;
+  return ov;
+}
+
+function blockSvg(an) {
+  const W = 168, G = 22, BH = 34, TOP = 44;
+  const maxN = Math.max(...an.units.map((u) => u.steps.length));
+  const width = an.units.length * (W + G) + G;
+  const height = TOP + maxN * (BH + 24) + 44;
+  const parts = an.units.map((u, i) => {
+    const x = G + i * (W + G);
+    const color = u.status === 'bottleneck' ? '#c2410c' : u.status === 'near' ? '#b45309' : '#94a3b8';
+    const boxH = u.steps.length * (BH + 24) + 8;
+    const label = u.status === 'ok' ? '' : `<text x="${x + W / 2}" y="${TOP - 26}" text-anchor="middle" font-size="13" font-weight="700" fill="${color}">${u.status === 'bottleneck' ? '병목 예상' : '병목 후보'}</text>`;
+    const blocks = u.steps.map((st, j) => {
+      const y = TOP + 6 + j * (BH + 24);
+      const changed = st.timeS !== st.designS;
+      return `<rect x="${x + 10}" y="${y}" width="${W - 20}" height="${BH}" rx="3" fill="#1e5a7a" stroke="#0f3a52"/>
+        <text x="${x + W / 2}" y="${y + BH / 2 + 5}" text-anchor="middle" font-size="13" fill="#fff">${esc(st.action)}</text>
+        <text x="${x + W / 2}" y="${y + BH + 16}" text-anchor="middle" font-size="12" fill="#0f172a">${changed ? `${sec(st.designS)} → ` : ''}${sec(st.timeS)} s</text>`;
+    }).join('');
+    return `${label}<rect x="${x}" y="${TOP - 4}" width="${W}" height="${boxH}" rx="6" fill="none" stroke="${color}" stroke-width="${u.status === 'ok' ? 1 : 2}" stroke-dasharray="${u.status === 'ok' ? '0' : '5 4'}"/>
+      <text x="${x + W / 2}" y="${TOP - 10}" text-anchor="middle" font-size="12" fill="#475569">${esc(u.unit)}${u.qty > 1 ? ` × ${u.qty}` : ''}</text>
+      ${blocks}
+      <text x="${x + W / 2}" y="${TOP + boxH + 18}" text-anchor="middle" font-size="12" font-weight="600" fill="${color === '#94a3b8' ? '#475569' : color}">부하 ${sec(u.loadS)} s/개 · ${Math.round(u.load * 100)}%</text>`;
+  }).join('');
+  return `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="유닛별 동작 블록 그림" style="width:100%;max-width:${width}px;height:auto">${parts}</svg>`;
+}
+
+function renderSeq() {
+  const eq = curEquip();
+  const ov = overridesOf(eq);
+  const ef = improvementEffect(eq.steps, ov);
+  const an = ef.after;
+  const unitStatus = new Map(an.units.map((u) => [u.unit, u]));
+  const edits = editsOf(eq);
+  const kb = state.kb.filter((r) => r.equipment !== eq.name);
+  const rec = recommend(eq.steps, kb);
+  const changed = Object.keys(ov).length > 0;
+  const hasImg = !!eq.drawing;
+  const view = hasImg && state.drawView === 'image' ? 'image' : 'auto';
+  const lineSteps = state.steps.map((s) => s.name);
+  const msg = state.seqMsg;
+  state.seqMsg = null;
+
+  $main.innerHTML = `
+  ${header('CAPA 시뮬레이터 · 설비 동작 분석', capaSeg())}
+  <section class="card" aria-label="설비 등록">
+    <div class="head"><h2>설비 선택 · 등록</h2><span class="muted">Sequence CSV 머리글: step,unit,action,time_s (필수) · qty,x_pct,y_pct (선택) · 파일은 브라우저 안에서만 처리</span></div>
+    <div class="head">
+      <label class="f">설비 <select id="eqSel">${state.equips.map((e) => `<option value="${esc(e.id)}" ${e.id === eq.id ? 'selected' : ''}>${esc(e.name)} · 동작 ${e.steps.length}개</option>`).join('')}</select></label>
+      <label class="f">새 설비 이름 <input type="text" id="eqName" maxlength="60" placeholder="예: 신규 검사기 C 설계안"></label>
+      <label class="btn" for="seqCsv">Sequence CSV 등록</label><input id="seqCsv" type="file" accept=".csv,text/csv" hidden>
+      <label class="btn ghost" for="drwImg">도면 이미지 붙이기</label><input id="drwImg" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+      <button type="button" class="btn ghost" id="tplCsv">예시 CSV 받기</button>
+    </div>
+    ${msg ? `<ul class="${msg.ok ? 'okbox' : 'errors'}" role="status">${msg.lines.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>` : ''}
+  </section>
+  <section class="kpis" aria-label="설비 지표">
+    ${kpi('설비 CT [s/개]', `${changed ? `${sec(ef.before.ctS)} → ` : ''}${sec(an.ctS)}`, '유닛 부하의 최댓값', changed && ef.ctDeltaS < 0 ? false : an.units.some((u) => u.status === 'near'))}
+    ${kpi('시간당 처리량 [개/h]', `${changed ? `${int(ef.before.uph)} → ` : ''}${int(an.uph)}`, changed ? `${ef.uphDeltaPct >= 0 ? '+' : ''}${ef.uphDeltaPct.toFixed(1)}%` : '3600 ÷ CT')}
+    ${kpi('병목 유닛', esc(an.bottleneck), ef.bottleneckMoved ? `개선 후 ${esc(ef.before.bottleneck)} → ${esc(an.bottleneck)}로 이동` : `병목 후보(부하 ≥ 85%) ${an.units.filter((u) => u.status === 'near').length}개`, true)}
+    ${kpi('밸런스 효율 [%]', pct(an.balance), 'Σ 유닛 부하 ÷ (유닛 수 × CT)')}
+  </section>
+  <section class="card" aria-label="동작 그림">
+    <div class="head"><h2>동작 그림 · 병목 위치</h2>
+      ${hasImg ? `<div class="seg" role="group" aria-label="그림 종류"><button type="button" data-dv="auto" aria-pressed="${view === 'auto'}">블록 그림</button><button type="button" data-dv="image" aria-pressed="${view === 'image'}">도면</button></div>` : '<span class="muted">도면 이미지를 붙이면 그 위에 병목 위치를 표시합니다</span>'}
+      <span class="muted">주황 점선 = 병목 예상 · 갈색 점선 = 병목 후보(부하 ≥ 85%) · 개선값이 있으면 "설계값 → 개선값"</span></div>
+    ${view === 'auto' ? `<div class="scroll">${blockSvg(an)}</div>` : `
+      <div class="head"><label class="f">위치 지정할 동작 <select id="placeSel"><option value="">선택 안 함</option>${eq.steps.map((st) => `<option value="${esc(st.step)}" ${state.placeStep === st.step ? 'selected' : ''}>${esc(st.step)} · ${esc(st.unit)} / ${esc(st.action)}${st.x === null ? ' (미지정)' : ''}</option>`).join('')}</select></label><span class="muted">동작을 고른 뒤 도면을 누르면 그 자리에 표시합니다</span></div>
+      <div class="drw" id="drw"><img id="drwShow" alt="${esc(eq.name)} 도면">${an.units.flatMap((u) => u.steps).filter((st) => st.x !== null).map((st) => { const u = unitStatus.get(st.unit); return `<span class="pin ${u.status}" style="left:${st.x}%;top:${st.y}%">${esc(st.action)} ${sec(st.timeS)} s${u.status === 'bottleneck' ? ' · 병목' : u.status === 'near' ? ' · 후보' : ''}</span>`; }).join('')}</div>`}
+  </section>
+  <section class="card" aria-label="동작별 시간과 개선 입력">
+    <div class="head"><h2>동작별 시간 · 개선 입력</h2><span class="muted">개선 후 시간[s]을 넣으면 바로 다시 계산 · 조치 내용까지 적은 행만 기록으로 저장</span>
+      <div class="controls"><button type="button" class="btn" id="saveRec">개선 기록 저장</button><button type="button" class="btn ghost" id="clearEd">입력 지우기</button></div></div>
+    <div class="scroll"><table><thead><tr><th>유닛</th><th>step</th><th>동작</th><th>설계값 [s]</th><th>개선 후 [s]</th><th style="min-width:260px">조치 내용</th><th>유닛 부하 [s/개]</th><th>유닛 부하율 [%]</th><th>상태</th></tr></thead><tbody>
+    ${eq.steps.map((st) => { const u = unitStatus.get(st.unit); const e = edits[st.step] || {}; return `<tr class="${u.status === 'ok' ? '' : 'warn'}"><td>${esc(st.unit)}${u.qty > 1 ? ` × ${u.qty}` : ''}</td><td class="mono">${esc(st.step)}</td><td><strong>${esc(st.action)}</strong></td><td>${sec(st.timeS)}</td>
+      <td><input type="number" class="cap-in" min="0.1" step="0.1" data-after="${esc(st.step)}" value="${Number.isFinite(e.afterS) ? e.afterS : ''}" aria-label="${esc(st.action)} 개선 후 시간 [s]"></td>
+      <td><input type="text" style="width:100%" maxlength="500" data-note="${esc(st.step)}" value="${esc(e.note || '')}" placeholder="예: 대기 시간 센서 확인 방식으로 변경" aria-label="${esc(st.action)} 조치 내용"></td>
+      <td>${sec(u.loadS)}</td><td>${pct(u.load, 0)}</td><td class="${u.status === 'ok' ? '' : 'bad'}">${STATUS[u.status]}</td></tr>`; }).join('')}
+    </tbody></table></div>
+    <div class="head"><label class="f">라인 CAPA 단계 <select id="lineStep">${lineSteps.map((n) => `<option ${n === '⑧ 검사' ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></label>
+      <button type="button" class="btn ghost" id="toLine">이 설비 CT를 라인 사이클타임으로 반영 →</button>
+      <span class="muted">${sec(an.ctS)} s/개 ÷ 60 [s/min] = ${(an.ctS / 60).toFixed(3)} min/개·대 (설비 1대 기준)</span></div>
+  </section>
+  <section class="card" aria-label="설계 단계 권고">
+    <div class="head"><h2>설계 단계 권고 · 과거 개선 기록 ${int(kb.length)}건 검색</h2>
+      <span class="muted">설계값 기준 · 같은 설비의 기록은 제외 · 동작 이름 유사도(동의어 포함)로 찾은 규칙 기반 권고이며 LLM 판단이 아님</span>
+      <div class="controls"><button type="button" class="btn ghost" id="copyPrompt">LLM용 질문 복사</button></div></div>
+    ${rec.items.length ? rec.items.map((it) => `<div class="cause"><span class="rank ${it.level === 'info' ? '' : 'hot'}">${it.level === 'need' ? '!' : it.level === 'watch' ? '?' : 'i'}</span><div style="flex:1">
+      <div class="head" style="gap:8px"><strong style="font-size:14px">${esc(it.unit)} / ${esc(it.action)} · ${sec(it.timeS)} s</strong><span class="${LEVEL[it.level][1]}">${LEVEL[it.level][0]}</span><span class="muted">유닛 부하율 ${pct(it.unitLoad, 0)} (${STATUS[it.unitStatus]})${it.estS ? ` · 과거 비율 적용 시 ${sec(it.timeS)} → ${sec(it.estS)} s` : ''}</span></div>
+      ${it.level === 'watch' ? '<div class="muted">비슷한 과거 기록이 없습니다. 병목 유닛의 가장 긴 동작이므로 설계 검토 때 시간 근거(모터 속도·대기 시간·측정 시간)를 먼저 확인하세요.</div>' : ''}
+      ${it.matches.map((m) => `<div class="muted" style="margin-top:4px">· 유사도 ${pct(m.score, 0)} — ${esc(m.r.equipment)} ${esc(m.r.unit)}/${esc(m.r.action)} ${sec(m.r.beforeS)} → ${sec(m.r.afterS)} s (${esc(m.r.date)}): ${esc(m.r.note)}</div>`).join('')}
+    </div></div>`).join('') : '<p class="muted" style="margin:0">권고할 동작이 없습니다.</p>'}
+    ${rec.expected ? `<div style="font-size:13px">'개선 필요' 동작에 과거 개선 비율을 적용하면 설비 CT ${sec(rec.analysis.ctS)} → <strong>${sec(rec.expected.ctS)} s/개</strong>, 다음 병목 유닛 <strong>${esc(rec.expected.bottleneck)}</strong> (예상치 · 같은 조치가 이 설비에도 통한다는 가정)</div>` : ''}
+    <textarea id="promptBox" class="mono" rows="6" readonly hidden aria-label="LLM용 질문"></textarea>
+  </section>
+  <section class="card" aria-label="개선 기록">
+    <div class="head"><h2>개선 기록 · ${int(state.kb.length)}건</h2><span class="muted">이 브라우저에만 저장 · 팀 공유는 JSON 내보내기/불러오기 · (합성) = 예시 기록</span>
+      <div class="controls"><button type="button" class="btn ghost" id="kbOut">JSON 내보내기</button><label class="btn ghost" for="kbIn">JSON 불러오기</label><input id="kbIn" type="file" accept=".json,application/json" hidden><button type="button" class="btn ghost" id="kbReset">예시로 초기화</button></div></div>
+    <div class="scroll"><table><thead><tr><th>날짜</th><th>설비</th><th>유닛 / 동작</th><th>개선 전 → 후 [s]</th><th>단축 [%]</th><th>조치 내용</th></tr></thead><tbody>
+    ${[...state.kb].sort((a, b) => b.date.localeCompare(a.date)).map((r) => `<tr><td>${esc(r.date)}</td><td>${esc(r.equipment)}${r.synthetic ? ' <span class="muted">(합성)</span>' : ''}</td><td>${esc(r.unit)} / ${esc(r.action)}</td><td>${sec(r.beforeS)} → ${sec(r.afterS)}</td><td>${pct(1 - r.afterS / r.beforeS, 0)}</td><td>${esc(r.note)}</td></tr>`).join('')}
+    </tbody></table></div>
+  </section>`;
+
+  bindCapaSeg();
+  const img = $main.querySelector('#drwShow');
+  if (img) img.src = eq.drawing;
+  $main.querySelector('#eqSel').addEventListener('change', (e) => { state.equipSel = e.target.value; state.placeStep = ''; render(); });
+  $main.querySelectorAll('[data-dv]').forEach((b) => b.addEventListener('click', () => { state.drawView = b.dataset.dv; render(); }));
+  $main.querySelector('#placeSel')?.addEventListener('change', (e) => { state.placeStep = e.target.value; });
+  $main.querySelector('#drw')?.addEventListener('click', (ev) => {
+    if (!state.placeStep) return;
+    const r = ev.currentTarget.getBoundingClientRect();
+    const st = eq.steps.find((x) => x.step === state.placeStep);
+    if (!st) return;
+    st.x = Math.round(((ev.clientX - r.left) / r.width) * 1000) / 10;
+    st.y = Math.round(((ev.clientY - r.top) / r.height) * 1000) / 10;
+    render();
+  });
+  $main.querySelectorAll('[data-after]').forEach((el) => el.addEventListener('change', () => {
+    const e = (editsOf(eq)[el.dataset.after] ||= {});
+    const v = el.value === '' ? NaN : Number(el.value);
+    if (el.value !== '' && !(v > 0)) { state.seqMsg = { ok: false, lines: ['개선 후 시간[s]은 0보다 커야 합니다.'] }; e.afterS = NaN; } else e.afterS = v;
+    render();
+  }));
+  $main.querySelectorAll('[data-note]').forEach((el) => el.addEventListener('change', () => { (editsOf(eq)[el.dataset.note] ||= {}).note = el.value; }));
+  $main.querySelector('#clearEd').addEventListener('click', () => { state.seqEdits[eq.id] = {}; render(); });
+  $main.querySelector('#saveRec').addEventListener('click', () => {
+    const lines = [];
+    const add = [];
+    for (const st of eq.steps) {
+      const e = edits[st.step];
+      if (!e || !Number.isFinite(e.afterS)) continue;
+      const r = { id: `U${Date.now().toString(36)}${add.length}`, equipment: eq.name, unit: st.unit, action: st.action, beforeS: st.timeS, afterS: e.afterS, note: (e.note || '').trim(), date: today() };
+      const errs = validateRecord(r);
+      if (!r.note) errs.push('조치 내용을 적어 주세요.');
+      if (errs.length) lines.push(`${st.step} ${st.action}: ${errs.join(' ')}`); else add.push(r);
+    }
+    if (!add.length && !lines.length) lines.push('개선 후 시간[s]과 조치 내용을 넣은 행이 없습니다.');
+    state.kb.push(...add);
+    const saved = add.length ? saveKb() : true;
+    state.seqMsg = { ok: !lines.length, lines: [...(add.length ? [`${add.length}건을 개선 기록에 저장했습니다${saved ? '' : ' (브라우저 저장소를 쓸 수 없어 이 화면에서만 유지)'}.`] : []), ...lines] };
+    render();
+  });
+  $main.querySelector('#toLine').addEventListener('click', () => {
+    const name = $main.querySelector('#lineStep').value;
+    const step = state.steps.find((x) => x.name === name);
+    if (step) step.ctMin = Math.round((an.ctS / 60) * 1000) / 1000;
+    state.capaView = 'line';
+    render();
+  });
+  $main.querySelector('#copyPrompt').addEventListener('click', async () => {
+    const txt = buildPrompt(eq.name, eq.steps, rec);
+    const box = $main.querySelector('#promptBox');
+    box.value = txt;
+    box.hidden = false;
+    try { await navigator.clipboard.writeText(txt); $main.querySelector('#copyPrompt').textContent = '복사했습니다 ✓'; } catch { box.select(); }
+  });
+  $main.querySelector('#tplCsv').addEventListener('click', () => download('sequence_template.csv', `${SAMPLE_SEQ_A}\n`, 'text/csv'));
+  $main.querySelector('#kbOut').addEventListener('click', () => download(`improvement_records_${today()}.json`, JSON.stringify({ records: state.kb }, null, 2), 'application/json'));
+  $main.querySelector('#kbReset').addEventListener('click', () => { state.kb = SAMPLE_RECORDS.map((r) => ({ ...r })); saveKb(); state.seqMsg = { ok: true, lines: ['개선 기록을 예시 5건으로 되돌렸습니다.'] }; render(); });
+  $main.querySelector('#kbIn').addEventListener('change', (e) => readText(e.target.files[0], (text) => {
+    const p = parseKnowledge(text);
+    const ids = new Set(state.kb.map((r) => r.id));
+    const fresh = p.records.filter((r) => !ids.has(r.id));
+    state.kb.push(...fresh);
+    if (fresh.length) saveKb();
+    state.seqMsg = { ok: !p.errors.length, lines: [`${fresh.length}건 추가 (같은 id ${p.records.length - fresh.length}건 건너뜀)`, ...p.errors.slice(0, 8)] };
+    render();
+  }));
+  $main.querySelector('#seqCsv').addEventListener('change', (e) => readText(e.target.files[0], (text, file) => {
+    const p = parseSequenceCsv(text);
+    if (p.errors.length) { state.seqMsg = { ok: false, lines: [`${file.name}: 등록하지 않았습니다.`, ...p.errors.slice(0, 8), ...(p.errors.length > 8 ? [`외 ${p.errors.length - 8}건`] : [])] }; render(); return; }
+    const name = ($main.querySelector('#eqName').value.trim() || file.name.replace(/\.csv$/i, '')).slice(0, 60);
+    const id = `U${state.equips.length + 1}`;
+    state.equips.push({ id, name, steps: p.steps, drawing: null });
+    state.equipSel = id;
+    state.seqMsg = { ok: true, lines: [`'${name}' 등록 · 동작 ${p.steps.length}개 · 아래 설계 단계 권고를 확인하세요.`] };
+    render();
+  }));
+  $main.querySelector('#drwImg').addEventListener('change', (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    if (!/^image\/(png|jpeg|webp)$/.test(file.type)) { state.seqMsg = { ok: false, lines: ['PNG·JPG·WEBP 이미지만 붙일 수 있습니다.'] }; render(); return; }
+    if (file.size > 5 * 1024 * 1024) { state.seqMsg = { ok: false, lines: ['이미지가 5 MB를 넘습니다.'] }; render(); return; }
+    const reader = new FileReader();
+    reader.onload = () => { eq.drawing = reader.result; state.drawView = 'image'; render(); };
+    reader.readAsDataURL(file);
+  });
+}
+
+function readText(file, done) {
+  if (!file) return;
+  if (file.size > 2 * 1024 * 1024) { state.seqMsg = { ok: false, lines: ['파일이 2 MB를 넘습니다.'] }; render(); return; }
+  const reader = new FileReader();
+  reader.onload = () => done(String(reader.result), file);
+  reader.onerror = () => { state.seqMsg = { ok: false, lines: ['파일을 읽지 못했습니다.'] }; render(); };
+  reader.readAsText(file);
+}
+
+function download(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 // ---------- E. 대형 패키지 휨 ----------
