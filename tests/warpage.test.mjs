@@ -141,3 +141,19 @@ test('리뷰 반영: 보정 단위 반올림이 있어도 돌려준 허용 휨�
   assert.ok(ev.stats.sMin >= minStrokeFor(SPEC.internal) - 1e-12, `${w} µm에서 덜 눌린 핀 발생`);
   assert.equal(ev.stats.overComp, 0);
 });
+
+test('리뷰 반영 2: 짝수 배열도 틈 범위 = 입력 휨 크기, 일체형 압축량 범위도 같음', () => {
+  for (const shape of ['edge', 'center', 'saddle']) {
+    const g = gapMap(shape, 250, 6, 6).flat();
+    close(Math.max(...g) - Math.min(...g), 250, 1e-9);
+  }
+  const g = gapMap('edge', 250, 6, 6);
+  const ev = evaluateSocket({ testGap: g, offsets: moduleOffsets(g, 1, 1, 0), modRows: 1, modCols: 1, strokeMm: 0.3, maxCompMm: 0.5, noisePct: 0 });
+  close(ev.stats.rangeUm, 250, 1e-6);
+});
+
+test('리뷰 반영 2: 탐색 상한까지 통과하면 무제한이 아니라 상한 값을 돌려줌', () => {
+  const v = allowableWarpUm({ shape: 'edge', rows: 11, cols: 11, modRows: 1, modCols: 1, strokeMm: 1.0, maxCompMm: 2.0 });
+  assert.ok(Number.isFinite(v));
+  assert.equal(v, 1000);
+});

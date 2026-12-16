@@ -47,6 +47,7 @@ export function toView(grid, view) {
 
 // 이보다 큰 값은 오픈(단선)이거나 단위 착오(Ω, μΩ)로 보고 받지 않는다.
 export const MAX_CRES_MOHM = 100000;
+export const MAX_PINMAP_PINS = 40000; // A 화면이 다루는 최대 핀 수(CSV·다른 화면에서 보내는 맵 공통)
 
 // CSV 형식: 헤더 ball,cres_mohm 또는 row,col,cres_mohm (row·col은 1부터).
 export function parsePinCsv(text) {
@@ -89,7 +90,7 @@ export function parsePinCsv(text) {
     maxC = Math.max(maxC, pos.col);
   }
   if (cells.size === 0) return { grid: null, errors: errors.length ? errors : ['읽은 핀이 없습니다.'] };
-  if ((maxR + 1) * (maxC + 1) > 40000) return { grid: null, errors: ['핀 수가 40,000개를 넘습니다.'] };
+  if ((maxR + 1) * (maxC + 1) > MAX_PINMAP_PINS) return { grid: null, errors: [`핀 수가 ${MAX_PINMAP_PINS.toLocaleString('ko-KR')}개를 넘습니다.`] };
   // 빠진 핀은 null로 두고, 계산에서 제외한다(0으로 채우면 평균이 왜곡된다).
   const grid = Array.from({ length: maxR + 1 }, (_, r) => Array.from({ length: maxC + 1 }, (_, c) => {
     const v = cells.get(`${r},${c}`);
@@ -208,10 +209,12 @@ export function classifyPattern(grid) {
     const compact = size / (h * w) >= 0.5 && Math.max(h, w) < 0.4 * Math.min(R, C);
     if (compact) blobs.push({ size, border: y0 === 0 || x0 === 0 || y1 === R - 1 || x1 === C - 1 });
   }
-  // 맵 테두리에 닿은 덩어리가 2개 이상이면(예: 휨으로 네 모서리가 함께 덜 눌림) 국부 결함이 아니라
-  // 테두리 전반의 문제로 보고 군집에서 뺀다. 테두리에 닿은 덩어리가 1개뿐이면 군집으로 센다.
-  const borderBlobs = blobs.filter((b) => b.border).length;
-  for (const b of blobs) if (!b.border || borderBlobs < 2) biggest = Math.max(biggest, b.size);
+  // 테두리에 닿은 덩어리는 다음 경우 국부 결함이 아니라 테두리 전반의 문제(예: 휨으로 모서리가 덜 눌림)로 보고 군집에서 뺀다.
+  //  ① 바깥 줄 전체가 이미 높다(가장자리 점수 ≥ 0.35) ② 테두리에 닿은 4핀 이상 덩어리가 2개 이상이다.
+  // 4핀 미만 외톨이 핀은 ②의 개수에 넣지 않는다(진짜 군집 1개를 지우지 않도록).
+  const borderBlobs = blobs.filter((b) => b.border && b.size >= 4).length;
+  const borderIsEdge = edgeScore >= 0.35 || borderBlobs >= 2;
+  for (const b of blobs) if (!b.border || !borderIsEdge) biggest = Math.max(biggest, b.size);
   const clusterScore = biggest >= 4 ? clamp(biggest / 16) : 0;
 
   const scores = { edge: edgeScore, center: centerScore, cluster: clusterScore, stripe: stripeScore };

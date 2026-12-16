@@ -213,3 +213,10 @@ test('군집형: 테두리에 닿은 덩어리 1개는 군집, 네 모서리 동
   const corners = bump(base(), [...block(0, 0), ...block(0, 29), ...block(29, 0), ...block(29, 29)]);
   assert.notEqual(classifyPattern(corners).pattern, 'cluster');
 });
+
+test('군집형: 테두리 외톨이 핀 1개가 진짜 테두리 군집을 지우지 않음', () => {
+  const g = generateSocket({ pattern: 'stable', warpMm: 0.02, seed: 4 });
+  for (let r = 0; r < 3; r++) for (let c = 10; c < 13; c++) g[r][c] += 25;
+  g[31][25] += 25;
+  assert.equal(classifyPattern(g).pattern, 'cluster');
+});

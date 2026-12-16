@@ -75,16 +75,30 @@ export function pinGrid({ widthMm, lengthMm, pitchMm }) {
 
 const coord = (i, n) => (n > 1 ? (i - (n - 1) / 2) / ((n - 1) / 2) : 0);
 
-// 휨 지도: 핀마다 틈[µm]
-export function gapMap(shape, warpUm, rows, cols) {
+// 핀 위치의 모양 값을 0~1로 다시 맞춘다. 짝수 배열은 한가운데 핀이 없어 최솟값이 0이 아니므로,
+// 그대로 쓰면 입력한 휨 크기(최댓값 − 최솟값)보다 작은 휨이 들어간다.
+export function unitShape(shape, rows, cols) {
   const g = [];
+  let lo = Infinity;
+  let hi = -Infinity;
   for (let r = 0; r < rows; r++) {
     const row = new Array(cols);
     const v = coord(r, rows);
-    for (let c = 0; c < cols; c++) row[c] = warpUm * shapeAt(shape, coord(c, cols), v);
+    for (let c = 0; c < cols; c++) {
+      const x = shapeAt(shape, coord(c, cols), v);
+      row[c] = x;
+      if (x < lo) lo = x;
+      if (x > hi) hi = x;
+    }
     g.push(row);
   }
-  return g;
+  const span = hi - lo;
+  return span > 0 ? g.map((row) => row.map((x) => (x - lo) / span)) : g.map((row) => row.map(() => 0));
+}
+
+// 휨 지도: 핀마다 틈[µm]. 최댓값 − 최솟값 = 휨 크기[µm]
+export function gapMap(shape, warpUm, rows, cols) {
+  return unitShape(shape, rows, cols).map((row) => row.map((x) => warpUm * x));
 }
 
 export function moduleIndex(r, c, rows, cols, modRows, modCols) {
@@ -181,7 +195,8 @@ export function allowableWarpUm({ shape, rows, cols, modRows, modCols, stepUm = 
     return true;
   };
   if (!ok(0)) return 0; // 휨이 없어도 기준을 못 지키면 허용 휨 0 (평탄 모양 포함)
-  if (ok(hiUm)) return Infinity;
+  if (shape === 'flat') return Infinity; // 틈이 늘 0이라 휨 크기와 무관
+  if (ok(hiUm)) return hiUm; // 탐색 상한까지 통과: '상한 이상'이지 무제한이 아니다(화면은 ≥ 로 표시)
   // 이분 탐색(1 µm 이하까지). 보정 단위가 있으면 반올림 때문에 경계가 단위[µm] 안에서 흔들릴 수 있다.
   let lo = 0;
   let hi = hiUm;
@@ -202,8 +217,9 @@ export function firstPassYield({ testShape, testWarpUm, cvPct, offsets, rows, co
   const n = rows * cols;
   const unit = new Float64Array(n);
   const off = new Float64Array(n);
+  const shapeGrid = unitShape(testShape, rows, cols);
   for (let r = 0, i = 0; r < rows; r++) for (let c = 0; c < cols; c++, i++) {
-    unit[i] = shapeAt(testShape, coord(c, cols), coord(r, rows));
+    unit[i] = shapeGrid[r][c];
     off[i] = offsets[moduleIndex(r, c, rows, cols, modRows, modCols)];
   }
   const rand = rng(seed);

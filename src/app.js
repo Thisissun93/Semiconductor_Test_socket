@@ -1,12 +1,12 @@
 // 화면 그리기. 계산은 pinmap.js · spc.js · capa.js · trace.js에 두고 여기서는 표시만 한다.
-import { ballName, toView, parsePinCsv, summarize, classifyPattern, PATTERN_INFO } from './pinmap.js';
+import { ballName, toView, parsePinCsv, summarize, classifyPattern, PATTERN_INFO, MAX_PINMAP_PINS } from './pinmap.js';
 import { imrLimits, checkRules, limitOrderWarning } from './spc.js';
 import { lineCapacity, scenario, validateStep, DEFAULT_STEPS, DEFAULT_HOURS, DEFAULT_DEMAND } from './capa.js';
 import { SPEC, MODEL, LOT_DEFS, TRACE, MIX_BATCHES, MATERIAL_LOTS, RECIPES, NOW, generateLot, baselineSocketMax } from './data.js';
 import { segmentsFromEvents, mixState, recipeTargets, inputCheck, traceSocketLot, batchForSocket, forwardTrace, commonality, inventory, hoursBetween } from './genealogy.js';
 import { potLifeAt, settlingMmPerH, remixIntervalH, usableLifeH, evaluateBatch, fifoOrder, batchLoss, recommendedBatchKg, STATUS_INFO, DEFAULT_RULES, DEFAULT_SETTLE, DEFAULT_PLAN } from './potlife.js';
 import { evaluate } from './trace.js';
-import { SHAPE_INFO, MODULE_PRESETS, DEFAULT_WARP, validateWarpInput, pinGrid, compareSockets, allowableWarpUm, minStrokeFor, gapMap, moduleIndex } from './warpage.js';
+import { SHAPE_INFO, MODULE_PRESETS, DEFAULT_WARP, LIMITS, validateWarpInput, pinGrid, compareSockets, allowableWarpUm, minStrokeFor, gapMap, moduleIndex } from './warpage.js';
 
 const $main = document.getElementById('main');
 const $tip = document.getElementById('tip');
@@ -873,7 +873,7 @@ function renderWarp() {
     const presets = MODULE_PRESETS.some(([c, r]) => c === w.modCols && r === w.modRows) ? MODULE_PRESETS : [...MODULE_PRESETS, [w.modCols, w.modRows]].sort((a, b) => a[0] * a[1] - b[0] * b[1]);
     const allow = cached(allowKey, () => presets.map(([mc, mr]) => ({ mc, mr, um: allowableWarpUm({ shape: w.testShape, rows, cols, modRows: mr, modCols: mc, stepUm: mc * mr > 1 ? w.stepUm : 0, strokeMm: w.strokeMm, maxCompMm: w.maxCompMm }) })));
     const allowOf = (mc, mr) => allow.find((a) => a.mc === mc && a.mr === mr)?.um;
-    const um = (x) => (Number.isFinite(x) ? `${int(x)} µm` : '제한 없음');
+    const um = (x) => (!Number.isFinite(x) ? '제한 없음(휨 없음)' : x >= LIMITS.warpUm[1] ? `≥ ${int(x)} µm` : `${int(x)} µm`);
     const maxAllow = Math.max(...allow.map((a) => (Number.isFinite(a.um) ? a.um : 0)), w.testWarpUm, 1);
     const sock = [res.mono, res.modular];
     const name = (x) => (x.modRows * x.modCols === 1 ? '일체형' : `모듈형 ${x.modCols} × ${x.modRows}`);
@@ -920,7 +920,7 @@ function renderWarp() {
         <button type="button" data-wv="comp" aria-pressed="${state.warpView === 'comp'}">압축량 [mm]</button>
         <button type="button" data-wv="cres" aria-pressed="${state.warpView === 'cres'}">CRES [mΩ]</button>
       </div>
-      <button type="button" class="btn ghost" id="toPinmap">일체형 맵을 A 화면에서 분석 →</button>
+      ${rows * cols <= MAX_PINMAP_PINS ? '<button type="button" class="btn ghost" id="toPinmap">일체형 맵을 A 화면에서 분석 →</button>' : `<span class="muted">A 화면 분석은 ${int(MAX_PINMAP_PINS)}핀 이하에서만 가능</span>`}
     </div>
     <div class="row">
       ${sock.map((x, i) => `<div><strong style="font-size:14px">${name(x)}</strong><div class="map-wrap"><canvas class="map" id="wmap${i}" role="img" aria-label="${name(x)} ${state.warpView === 'cres' ? 'CRES' : '압축량'} 맵"></canvas></div></div>`).join('')}
@@ -932,7 +932,7 @@ function renderWarp() {
   <section class="card" aria-label="모듈 수별 허용 휨">
     <div class="head"><h2>모듈 수별 허용 휨 [µm] · ${esc(SHAPE_INFO[w.testShape].label)}</h2><span class="muted">보정이 맞는 최선의 경우 · 세로 선 = 지금 시험 온도 휨 ${int(w.testWarpUm)} µm · 보정 단위 ${w.stepUm} µm 반영(일체형 제외)</span></div>
     <div class="scroll"><table><thead><tr><th>모듈 배치 [가로 × 세로]</th><th>모듈 수 [개]</th><th style="min-width:280px">허용 휨 [µm]</th></tr></thead><tbody>
-      ${allow.map((a) => { const fit = Number.isFinite(a.um) && a.um >= w.testWarpUm; const wpos = Math.min(100, (w.testWarpUm / maxAllow) * 100); return `<tr class="${fit ? '' : 'warn'}"><td>${a.mc * a.mr === 1 ? '일체형' : `${a.mc} × ${a.mr}`}${a.mc === w.modCols && a.mr === w.modRows ? ' (선택)' : ''}</td><td>${a.mc * a.mr}</td>
+      ${allow.map((a) => { const fit = a.um >= w.testWarpUm; const wpos = Math.min(100, (w.testWarpUm / maxAllow) * 100); return `<tr class="${fit ? '' : 'warn'}"><td>${a.mc * a.mr === 1 ? '일체형' : `${a.mc} × ${a.mr}`}${a.mc === w.modCols && a.mr === w.modRows ? ' (선택)' : ''}</td><td>${a.mc * a.mr}</td>
         <td><div style="display:flex;align-items:center;gap:8px"><div class="bar wbar"><div style="width:${Number.isFinite(a.um) ? Math.min(100, (a.um / maxAllow) * 100) : 100}%;background:${fit ? 'var(--ok)' : 'var(--warn)'}"></div><span class="vline" style="left:${wpos}%"></span></div><span style="min-width:80px">${um(a.um)}</span></div></td></tr>`; }).join('')}
     </tbody></table></div>
     <p class="muted" style="margin:0">모듈 높이 보정은 모듈 안의 평균 높이 차이만 없애고 모듈 안 기울기는 남깁니다. 휨은 가장자리로 갈수록 가팔라지므로 모듈 수를 늘려도 효과가 점점 줄어듭니다.</p>
@@ -958,7 +958,7 @@ function renderWarp() {
   if (res) {
     sock2Draw(res, w, testGap);
     $main.querySelectorAll('[data-wv]').forEach((b) => b.addEventListener('click', () => { state.warpView = b.dataset.wv; render(); }));
-    $main.querySelector('#toPinmap').addEventListener('click', () => {
+    $main.querySelector('#toPinmap')?.addEventListener('click', () => {
       state.upload = { name: `E 화면 휨 계산 · 일체형 ${w.widthMm} × ${w.lengthMm} mm · ${SHAPE_INFO[w.testShape].label} ${w.testWarpUm} µm`, cond: `스트로크 ${w.strokeMm} mm · 시험 온도 ${w.testTempC} ℃(합성 계산)`, fromWarp: true, grid: res.mono.cres, errors: [] };
       state.view = 'top';
       setTab('pinmap');
