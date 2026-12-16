@@ -139,32 +139,34 @@ export function normalizeName(s) {
   return String(s).normalize('NFKC').toLowerCase().replace(/[\s\-_().·/]+/g, '');
 }
 
+// 동의어 단어는 한 번만 정규화해 둔다.
+const SYN_NORM = Object.entries(SYNONYMS).map(([k, words]) => [k, words.map(normalizeName)]);
+
+// 이름 비교에 쓰는 값(정규화 이름·동의어 묶음·글자 2개 묶음)을 미리 만든다. 같은 이름을 여러 번 비교할 때 재사용.
+export function prepareName(s) {
+  if (s && typeof s === 'object' && 'norm' in s) return s;
+  const norm = normalizeName(s);
+  const tags = new Set(SYN_NORM.filter(([, words]) => words.some((w) => norm.includes(w))).map(([k]) => k));
+  const grams = new Set();
+  for (let i = 0; i < norm.length - 1; i++) grams.add(norm.slice(i, i + 2));
+  return { norm, tags, grams };
+}
+
 export function canonicalTags(s) {
-  const n = normalizeName(s);
-  return Object.entries(SYNONYMS).filter(([, words]) => words.some((w) => n.includes(normalizeName(w)))).map(([k]) => k);
+  return [...prepareName(s).tags];
 }
 
-function bigrams(s) {
-  const out = new Set();
-  for (let i = 0; i < s.length - 1; i++) out.add(s.slice(i, i + 2));
-  return out;
-}
-
-// 0~1. 정규화 이름이 같으면 1, 동의어 묶음이 겹치면 0.9, 아니면 글자 2개 묶음 Dice 계수.
+// 0~1. 정규화 이름이 같으면 1, 동의어 묶음이 겹치면 0.9, 아니면 글자 2개 묶음 Dice 계수. 문자열이나 prepareName 결과를 받는다.
 export function nameSimilarity(a, b) {
-  const na = normalizeName(a);
-  const nb = normalizeName(b);
-  if (!na || !nb) return 0;
-  if (na === nb) return 1;
-  const ta = canonicalTags(a);
-  const tb = canonicalTags(b);
-  if (ta.some((t) => tb.includes(t))) return 0.9;
-  const ba = bigrams(na);
-  const bb = bigrams(nb);
-  if (!ba.size || !bb.size) return 0;
+  const pa = prepareName(a);
+  const pb = prepareName(b);
+  if (!pa.norm || !pb.norm) return 0;
+  if (pa.norm === pb.norm) return 1;
+  for (const t of pa.tags) if (pb.tags.has(t)) return 0.9;
+  if (!pa.grams.size || !pb.grams.size) return 0;
   let inter = 0;
-  for (const g of ba) if (bb.has(g)) inter++;
-  return (2 * inter) / (ba.size + bb.size);
+  for (const g of pa.grams) if (pb.grams.has(g)) inter++;
+  return (2 * inter) / (pa.grams.size + pb.grams.size);
 }
 
 // ---------- 개선 기록 ----------
@@ -214,14 +216,22 @@ export function recommend(steps, records, { minAction = 0.5, top = 3 } = {}) {
   const an = analyzeSequence(steps);
   const unitOf = new Map(an.units.map((u) => [u.unit, u]));
   const items = [];
+  const prepared = records.map((r) => ({ r, action: prepareName(r.action), unit: prepareName(r.unit) }));
+  const nameCache = new Map();
+  const prep = (x) => { if (!nameCache.has(x)) nameCache.set(x, prepareName(x)); return nameCache.get(x); };
   for (const s of steps) {
     const u = unitOf.get(s.unit);
-    const matches = records
-      .map((r) => ({ r, act: nameSimilarity(s.action, r.action), un: nameSimilarity(s.unit, r.unit) }))
-      .filter((m) => m.act >= minAction)
-      .map((m) => ({ ...m, score: 0.75 * m.act + 0.25 * m.un }))
-      .sort((a, b) => b.score - a.score || a.r.afterS / a.r.beforeS - b.r.afterS / b.r.beforeS)
-      .slice(0, top);
+    const sa = prep(s.action);
+    const su = prep(s.unit);
+    const matches = [];
+    for (const p of prepared) {
+      const act = nameSimilarity(sa, p.action);
+      if (act < minAction) continue;
+      const un = nameSimilarity(su, p.unit);
+      matches.push({ r: p.r, act, un, score: 0.75 * act + 0.25 * un });
+    }
+    matches.sort((a, b) => b.score - a.score || a.r.afterS / a.r.beforeS - b.r.afterS / b.r.beforeS);
+    matches.length = Math.min(matches.length, top);
     const hot = u.status !== 'ok';
     let level = null;
     if (hot && matches.length) level = 'need';

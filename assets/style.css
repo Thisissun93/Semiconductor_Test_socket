@@ -89,7 +89,7 @@ svg text { font-family: inherit; }
 }
 .okbox { margin: 0; padding: 10px 14px 10px 28px; background: #f0fdf4; border: 1px solid #86efac; border-radius: 8px; font-size: 12px; color: #14532d; }
 .rank.hot { background: #fff1e8; color: var(--warn); }
-.drw { position: relative; display: inline-block; max-width: 100%; cursor: crosshair; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.drw { position: relative; display: block; align-self: flex-start; width: fit-content; max-width: 100%; cursor: crosshair; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 .drw img { display: block; max-width: 100%; height: auto; }
 .pin { position: absolute; transform: translate(-50%, -50%); font-size: 11px; font-weight: 600; padding: 3px 7px; border-radius: 999px; background: #1e5a7a; color: #fff; white-space: nowrap; box-shadow: 0 1px 3px rgba(0,0,0,.3); }
 .pin.near { background: var(--amber); }

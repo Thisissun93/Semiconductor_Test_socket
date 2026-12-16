@@ -6,7 +6,7 @@ import { SPEC, MODEL, LOT_DEFS, TRACE, MIX_BATCHES, MATERIAL_LOTS, RECIPES, NOW,
 import { segmentsFromEvents, mixState, recipeTargets, inputCheck, traceSocketLot, batchForSocket, forwardTrace, commonality, inventory, hoursBetween } from './genealogy.js';
 import { potLifeAt, settlingMmPerH, remixIntervalH, usableLifeH, evaluateBatch, fifoOrder, batchLoss, recommendedBatchKg, STATUS_INFO, DEFAULT_RULES, DEFAULT_SETTLE, DEFAULT_PLAN } from './potlife.js';
 import { evaluate } from './trace.js';
-import { parseSequenceCsv, analyzeSequence, improvementEffect, validateRecord, parseKnowledge, recordId, recommend, buildPrompt, SAMPLE_SEQ_A, SAMPLE_SEQ_B, SAMPLE_RECORDS } from './sequence.js';
+import { parseSequenceCsv, analyzeSequence, improvementEffect, validateRecord, parseKnowledge, recordId, MAX_RECORDS, recommend, buildPrompt, SAMPLE_SEQ_A, SAMPLE_SEQ_B, SAMPLE_RECORDS } from './sequence.js';
 import { SHAPE_INFO, MODULE_PRESETS, DEFAULT_WARP, LIMITS, validateWarpInput, pinGrid, compareSockets, allowableWarpUm, minStrokeFor, gapMap, moduleIndex } from './warpage.js';
 
 const KB_KEY = 'sts.kb.v1'; // state 초기화(loadKb)보다 먼저 선언해야 한다
@@ -64,6 +64,7 @@ const state = {
   equipSel: 'A',
   seqEdits: Object.create(null), // { [설비 id]: { [step]: { afterS, note } } }
   kb: loadKb(),
+  kbVersion: 0, // 기록이 바뀔 때마다 올려 권고 캐시를 비운다
   placeStep: '',
   seqMsg: null, // { ok, lines }
   drawView: 'auto', // auto | image
@@ -482,7 +483,7 @@ function renderCapa() {
     </div>
     <div class="scroll"><table><thead><tr><th>단계</th><th>사이클타임 [min/개·대]</th><th>설비 대수 [대]</th><th>가동률 [%]</th><th>재작업률 [%]</th></tr></thead><tbody>
     ${state.steps.map((s, i) => `<tr><td><strong>${esc(s.name)}</strong></td>
-      <td><input type="number" class="cap-in" data-i="${i}" data-k="ctMin" min="0.1" step="0.1" value="${s.ctMin}" aria-label="${esc(s.name)} 사이클타임 [min/개·대]"></td>
+      <td><input type="number" class="cap-in" data-i="${i}" data-k="ctMin" min="0.0001" step="any" value="${+s.ctMin.toFixed(4)}" aria-label="${esc(s.name)} 사이클타임 [min/개·대]"></td>
       <td><input type="number" class="cap-in" data-i="${i}" data-k="machines" min="0" step="1" value="${s.machines}" aria-label="${esc(s.name)} 설비 대수 [대]"></td>
       <td><input type="number" class="cap-in" data-i="${i}" data-k="availability" min="1" max="100" step="0.5" value="${+(s.availability * 100).toFixed(2)}" aria-label="${esc(s.name)} 가동률 [%]"></td>
       <td><input type="number" class="cap-in" data-i="${i}" data-k="reworkRate" min="0" max="99" step="0.1" value="${+(s.reworkRate * 100).toFixed(2)}" aria-label="${esc(s.name)} 재작업률 [%]"></td></tr>`).join('')}
@@ -812,6 +813,7 @@ const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(
 const LEVEL = { need: ['개선 필요', 'bad'], watch: ['병목 후보 · 기록 없음', 'bad'], info: ['참고', 'muted'] };
 const STATUS = { bottleneck: '병목', near: '병목 후보', ok: '여유' };
 
+let recCache = null;
 function curEquip() { return state.equips.find((e) => e.id === state.equipSel) || state.equips[0]; }
 // 업로드한 step 이름이 __proto__ 같은 값이어도 일반 키로 다루도록 프로토타입 없는 사전을 쓴다.
 function editsOf(eq) { return (state.seqEdits[eq.id] ||= Object.create(null)); }
@@ -854,7 +856,10 @@ function renderSeq() {
   const unitStatus = new Map(an.units.map((u) => [u.unit, u]));
   const edits = editsOf(eq);
   const kb = state.kb.filter((r) => r.equipment !== eq.name);
-  const rec = recommend(eq.steps, kb);
+  // 권고는 설계값과 기록에만 달려 있으므로, 개선값을 바꿀 때마다 다시 계산하지 않는다.
+  const recKey = `${eq.id}|${state.kbVersion}|${eq.steps.length}`;
+  if (!recCache || recCache.key !== recKey) recCache = { key: recKey, rec: recommend(eq.steps, kb) };
+  const rec = recCache.rec;
   const changed = Object.keys(ov).length > 0;
   const hasImg = !!eq.drawing;
   const view = hasImg && state.drawView === 'image' ? 'image' : 'auto';
@@ -930,7 +935,7 @@ function renderSeq() {
   $main.querySelector('#placeSel')?.addEventListener('change', (e) => { state.placeStep = e.target.value; });
   $main.querySelector('#drw')?.addEventListener('click', (ev) => {
     if (!state.placeStep) return;
-    const r = ev.currentTarget.getBoundingClientRect();
+    const r = $main.querySelector('#drwShow').getBoundingClientRect(); // 표시는 이미지 크기 기준 %이므로 클릭도 이미지 기준
     const st = eq.steps.find((x) => x.step === state.placeStep);
     if (!st) return;
     st.x = Math.round(((ev.clientX - r.left) / r.width) * 1000) / 10;
@@ -957,7 +962,10 @@ function renderSeq() {
       if (errs.length) lines.push(`${st.step} ${st.action}: ${errs.join(' ')}`); else add.push({ ...r, id: recordId(r) });
     }
     if (!add.length && !lines.length) lines.push('개선 후 시간[s]과 조치 내용을 넣은 행이 없습니다.');
+    const room = MAX_RECORDS - state.kb.length;
+    if (add.length > room) { lines.push(`기록은 ${int(MAX_RECORDS)}건까지 저장합니다. ${add.length - Math.max(0, room)}건은 저장하지 않았습니다. JSON으로 내보낸 뒤 정리해 주세요.`); add.length = Math.max(0, room); }
     state.kb.push(...add);
+    if (add.length) state.kbVersion++;
     const saved = add.length ? saveKb() : true;
     state.seqMsg = { ok: !lines.length, lines: [...(add.length ? [`${add.length}건을 개선 기록에 저장했습니다${saved ? '' : ' (브라우저 저장소를 쓸 수 없어 이 화면에서만 유지)'}.`] : []), ...lines] };
     render();
@@ -965,7 +973,7 @@ function renderSeq() {
   $main.querySelector('#toLine').addEventListener('click', () => {
     const name = $main.querySelector('#lineStep').value;
     const step = state.steps.find((x) => x.name === name);
-    if (step) step.ctMin = Math.round((an.ctS / 60) * 1000) / 1000;
+    if (step) step.ctMin = an.ctS / 60; // 반올림하지 않는다(짧은 CT가 0이 되지 않도록). 화면 표시만 반올림
     state.capaView = 'line';
     render();
   });
@@ -978,14 +986,17 @@ function renderSeq() {
   });
   $main.querySelector('#tplCsv').addEventListener('click', () => download('sequence_template.csv', `${SAMPLE_SEQ_A}\n`, 'text/csv'));
   $main.querySelector('#kbOut').addEventListener('click', () => download(`improvement_records_${today()}.json`, JSON.stringify({ records: state.kb }, null, 2), 'application/json'));
-  $main.querySelector('#kbReset').addEventListener('click', () => { state.kb = SAMPLE_RECORDS.map((r) => ({ ...r })); saveKb(); state.seqMsg = { ok: true, lines: ['개선 기록을 예시 5건으로 되돌렸습니다.'] }; render(); });
+  $main.querySelector('#kbReset').addEventListener('click', () => { state.kb = SAMPLE_RECORDS.map((r) => ({ ...r })); state.kbVersion++; saveKb(); state.seqMsg = { ok: true, lines: ['개선 기록을 예시 5건으로 되돌렸습니다.'] }; render(); });
   $main.querySelector('#kbIn').addEventListener('change', (e) => readText(e.target.files[0], (text) => {
     const p = parseKnowledge(text);
     const ids = new Set(state.kb.map((r) => r.id));
     const fresh = p.records.filter((r) => !ids.has(r.id));
-    state.kb.push(...fresh);
-    if (fresh.length) saveKb();
-    state.seqMsg = { ok: !p.errors.length, lines: [`${fresh.length}건 추가 (이미 있는 기록 ${p.records.length - fresh.length}건 건너뜀)`, ...p.errors.slice(0, 8)] };
+    const room = Math.max(0, MAX_RECORDS - state.kb.length);
+    const take = fresh.slice(0, room);
+    state.kb.push(...take);
+    if (take.length) { state.kbVersion++; saveKb(); }
+    const over = fresh.length - take.length;
+    state.seqMsg = { ok: !p.errors.length && !over, lines: [`${take.length}건 추가 (이미 있는 기록 ${p.records.length - fresh.length}건 건너뜀)`, ...(over ? [`기록은 ${int(MAX_RECORDS)}건까지라 ${over}건은 넣지 않았습니다.`] : []), ...p.errors.slice(0, 8)] };
     render();
   }));
   $main.querySelector('#seqCsv').addEventListener('change', (e) => readText(e.target.files[0], (text, file) => {

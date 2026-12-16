@@ -124,3 +124,12 @@ test('리뷰 반영: step 이름 __proto__도 일반 키로 개선값이 반영�
   assert.equal(an.bottleneck, '검사');
   assert.equal(Object.prototype.afterS, undefined);
 });
+
+test('리뷰 반영: 300개 동작 × 기록 2,000건 권고가 2초 안에 끝남', () => {
+  const steps = Array.from({ length: 300 }, (_, i) => ({ step: `S${i}`, unit: `유닛 ${i % 12}`, action: ['Pick-up', 'Align', 'Vision', 'CRES 검사', '도통 검사', '분류 배출'][i % 6] + ` ${i}`, timeS: 1 + (i % 7), qty: 1, x: null, y: null }));
+  const records = Array.from({ length: 2000 }, (_, i) => ({ ...SAMPLE_RECORDS[i % 5], id: `X${i}`, unit: `${SAMPLE_RECORDS[i % 5].unit} ${i}` }));
+  const t = Date.now();
+  const rec = recommend(steps, records);
+  assert.ok(Date.now() - t < 2000, `${Date.now() - t} ms`);
+  assert.ok(rec.items.length > 0);
+});
