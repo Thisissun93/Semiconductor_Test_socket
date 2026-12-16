@@ -2,10 +2,11 @@
 import { ballName, toView, parsePinCsv, summarize, classifyPattern, PATTERN_INFO } from './pinmap.js';
 import { imrLimits, checkRules, limitOrderWarning } from './spc.js';
 import { lineCapacity, scenario, validateStep, DEFAULT_STEPS, DEFAULT_HOURS, DEFAULT_DEMAND } from './capa.js';
-import { SPEC, LOT_DEFS, TRACE, MIX_BATCHES, MATERIAL_LOTS, RECIPES, NOW, generateLot, baselineSocketMax } from './data.js';
+import { SPEC, MODEL, LOT_DEFS, TRACE, MIX_BATCHES, MATERIAL_LOTS, RECIPES, NOW, generateLot, baselineSocketMax } from './data.js';
 import { segmentsFromEvents, mixState, recipeTargets, inputCheck, traceSocketLot, batchForSocket, forwardTrace, commonality, inventory, hoursBetween } from './genealogy.js';
 import { potLifeAt, settlingMmPerH, remixIntervalH, usableLifeH, evaluateBatch, fifoOrder, batchLoss, recommendedBatchKg, STATUS_INFO, DEFAULT_RULES, DEFAULT_SETTLE, DEFAULT_PLAN } from './potlife.js';
 import { evaluate } from './trace.js';
+import { SHAPE_INFO, MODULE_PRESETS, DEFAULT_WARP, validateWarpInput, pinGrid, compareSockets, allowableWarpUm, minStrokeFor, gapMap, moduleIndex } from './warpage.js';
 
 const $main = document.getElementById('main');
 const $tip = document.getElementById('tip');
@@ -52,6 +53,8 @@ const state = {
   fwdLot: null, // 정방향 추적할 소재 로트 (null = 의심 로트)
   leadDays: { A: 14, B: 14, P: 21 },
   safetyDays: 7,
+  warp: { ...DEFAULT_WARP },
+  warpView: 'comp', // comp | cres
 };
 
 function curLot() { return lots.find((l) => l.id === state.lot); }
@@ -156,7 +159,8 @@ function renderPinmap() {
   const lot = curLot();
   const sock = lot.sockets[state.socket];
   const source = state.upload ? state.upload.grid : sock.grid;
-  const title = state.upload ? `업로드 파일 ${esc(state.upload.name)}` : `소켓 S/N ${esc(sock.sn)}`;
+  const title = state.upload ? (state.upload.fromWarp ? esc(state.upload.name) : `업로드 파일 ${esc(state.upload.name)}`) : `소켓 S/N ${esc(sock.sn)}`;
+  const cond = state.upload?.fromWarp ? state.upload.cond : '4단자 측정 · 스트로크 0.30 mm · 25 ℃(합성 조건)';
   const stat = summarize(source, SPEC);
   const pat = state.upload ? classifyPattern(source) : sock.pattern;
   const info = PATTERN_INFO[pat.pattern];
@@ -183,7 +187,7 @@ function renderPinmap() {
   ${state.upload && state.upload.errors.length ? `<ul class="errors">${state.upload.errors.slice(0, 8).map((e) => `<li>${esc(e)}</li>`).join('')}${state.upload.errors.length > 8 ? `<li>외 ${state.upload.errors.length - 8}건</li>` : ''}</ul>` : ''}
   <div class="row">
     <section class="card" aria-label="핀별 CRES 맵" style="flex:1 1 520px">
-      <div class="head"><h2>핀별 CRES 맵 · ${title}</h2><span class="muted">${R} × ${C} = ${int(R * C)}핀 · 4단자 측정 · 스트로크 0.30 mm · 25 ℃(합성 조건)</span></div>
+      <div class="head"><h2>핀별 CRES 맵 · ${title}</h2><span class="muted">${R} × ${C} = ${int(R * C)}핀 · ${esc(cond)}</span></div>
       <div class="head">
         <div class="seg" role="group" aria-label="보기 방향">
           <button type="button" data-view="top" aria-pressed="${top}">윗면 보기 (DUT 쪽)</button>
@@ -768,11 +772,213 @@ function renderMix() {
   $main.querySelector('#mixReset')?.addEventListener('click', () => { state.rules = { ...DEFAULT_RULES }; state.settle = { ...DEFAULT_SETTLE }; state.plan = { ...DEFAULT_PLAN }; render(); });
 }
 
+// ---------- E. 대형 패키지 휨 ----------
+const WARP_FIELDS = [
+  ['package', '패키지', [['widthMm', '가로 [mm]', 1], ['lengthMm', '세로 [mm]', 1], ['pitchMm', '볼 피치 [mm]', 0.05]]],
+  ['room', '상온 25 ℃ 휨', [['roomWarpUm', '크기 [µm]', 5]]],
+  ['test', '시험 온도 휨', [['testTempC', '시험 온도 [℃]', 5], ['testWarpUm', '크기 [µm]', 5]]],
+  ['module', '모듈형 소켓', [['modCols', '가로 [개]', 1], ['modRows', '세로 [개]', 1], ['stepUm', '높이 보정 단위 [µm]', 1]]],
+  ['press', '누름 조건', [['strokeMm', '스트로크 [mm]', 0.01], ['maxCompMm', '과압 한계 [mm]', 0.01]]],
+  ['mc', '합격률 모의', [['cvPct', '패키지 간 휨 산포 [%]', 1], ['packages', '모의 패키지 수 [개]', 10]]],
+];
+const MODEL_TEXT = `${MODEL.rInf} + ${MODEL.a} × exp(−압축량[mm] ÷ ${MODEL.s0}) (A 화면과 같은 합성 모델)`;
+const warpCache = new Map();
+function cached(key, fn) {
+  if (!warpCache.has(key)) {
+    if (warpCache.size > 40) warpCache.clear();
+    warpCache.set(key, fn());
+  }
+  return warpCache.get(key);
+}
+
+function rgbRamp(stops, t) {
+  const x = Math.max(0, Math.min(0.9999, t)) * (stops.length - 1);
+  const i = Math.floor(x);
+  const f = x - i;
+  return stops[i].map((v, k) => Math.round(v + (stops[i + 1][k] - v) * f));
+}
+const CRES_STOPS = [[37, 99, 235], [191, 219, 254], [254, 202, 202], [220, 38, 38]];
+function compColor(s, w) {
+  if (s > w.maxCompMm) return [76, 29, 149]; // 과압 한계 초과
+  if (s < minStrokeFor(SPEC.internal)) return [124, 45, 18]; // 내부 기준 CRES를 못 지키는 압축량
+  const t = (s - w.strokeMm) / (w.maxCompMm - w.strokeMm); // -: 덜 눌림, +: 더 눌림
+  return t < 0 ? rgbRamp([[241, 245, 249], [251, 146, 60]], -t) : rgbRamp([[241, 245, 249], [167, 139, 250]], t);
+}
+
+function drawHeat(cv, res, w, gap) {
+  const R = res.cres.length;
+  const C = res.cres[0].length;
+  const off = document.createElement('canvas');
+  off.width = C;
+  off.height = R;
+  const og = off.getContext('2d');
+  const img = og.createImageData(C, R);
+  for (let r = 0, i = 0; r < R; r++) for (let c = 0; c < C; c++, i += 4) {
+    const rgb = state.warpView === 'cres'
+      ? (res.cres[r][c] > SPEC.usl ? [69, 10, 10] : rgbRamp(CRES_STOPS, (res.cres[r][c] - COLOR_MIN) / (COLOR_MAX - COLOR_MIN)))
+      : compColor(res.comp[r][c], w);
+    img.data[i] = rgb[0]; img.data[i + 1] = rgb[1]; img.data[i + 2] = rgb[2]; img.data[i + 3] = 255;
+  }
+  og.putImageData(img, 0, 0);
+  const cssW = Math.max(200, cv.parentElement.clientWidth);
+  const cssH = (cssW * R) / C;
+  const dpr = window.devicePixelRatio || 1;
+  cv.width = Math.round(cssW * dpr);
+  cv.height = Math.round(cssH * dpr);
+  cv.style.aspectRatio = `${C} / ${R}`;
+  const g = cv.getContext('2d');
+  g.scale(dpr, dpr);
+  g.imageSmoothingEnabled = false;
+  g.drawImage(off, 0, 0, cssW, cssH);
+  // 모듈 경계
+  g.strokeStyle = '#0f172a';
+  g.lineWidth = 1.5;
+  for (let k = 1; k < res.modCols; k++) { const x = (Math.ceil((k * C) / res.modCols) / C) * cssW; g.beginPath(); g.moveTo(x, 0); g.lineTo(x, cssH); g.stroke(); }
+  for (let k = 1; k < res.modRows; k++) { const y = (Math.ceil((k * R) / res.modRows) / R) * cssH; g.beginPath(); g.moveTo(0, y); g.lineTo(cssW, y); g.stroke(); }
+  cv.onmousemove = (ev) => {
+    const rect = cv.getBoundingClientRect();
+    const c = Math.floor(((ev.clientX - rect.left) / rect.width) * C);
+    const r = Math.floor(((ev.clientY - rect.top) / rect.height) * R);
+    if (r < 0 || c < 0 || r >= R || c >= C) { $tip.hidden = true; return; }
+    const k = moduleIndex(r, c, R, C, res.modRows, res.modCols);
+    $tip.textContent = `${ballName(r, c)} · 모듈 ${k + 1} · 틈 ${f1(gap[r][c])} µm · 높이 설정 ${f1(res.offsets[k])} µm · 압축량 ${res.comp[r][c].toFixed(3)} mm · CRES ${f1(res.cres[r][c])} mΩ`;
+    $tip.hidden = false;
+    $tip.style.left = `${ev.clientX + 14}px`;
+    $tip.style.top = `${ev.clientY + 14}px`;
+  };
+  cv.onmouseleave = () => { $tip.hidden = true; };
+}
+
+function renderWarp() {
+  const w = state.warp;
+  const errors = validateWarpInput(w);
+  const shapeSel = (key) => `<select data-shape="${key}">${Object.entries(SHAPE_INFO).map(([k, v]) => `<option value="${k}" ${w[key] === k ? 'selected' : ''}>${v.label}</option>`).join('')}</select>`;
+  const field = ([k, label, step]) => `<label class="f">${label} <input type="number" class="cap-in" data-w="${k}" step="${step}" value="${w[k]}"></label>`;
+  const inputs = WARP_FIELDS.map(([id, title, fields]) => `<div class="wgroup"><strong>${title}</strong>
+      ${id === 'room' ? `<label class="f">모양 ${shapeSel('roomShape')}</label>` : ''}${id === 'test' ? `<label class="f">모양 ${shapeSel('testShape')}</label>` : ''}
+      ${fields.map(field).join('')}</div>`).join('');
+  const { rows, cols } = errors.length ? { rows: 0, cols: 0 } : pinGrid(w);
+
+  let body = '';
+  let res = null;
+  let testGap = null;
+  if (errors.length) {
+    body = `<ul class="errors" role="alert">${errors.map((e) => `<li>${esc(e)}</li>`).join('')}</ul>`;
+  } else {
+    const key = JSON.stringify(w);
+    res = cached(`cmp:${key}`, () => compareSockets(w));
+    const alt = cached(`alt:${key}`, () => compareSockets({ ...w, calBasis: w.calBasis === 'test' ? 'room' : 'test' }));
+    testGap = cached(`gap:${w.testShape}:${w.testWarpUm}:${rows}:${cols}`, () => gapMap(w.testShape, w.testWarpUm, rows, cols));
+    const allowKey = `allow:${w.testShape}:${rows}:${cols}:${w.stepUm}:${w.strokeMm}:${w.maxCompMm}:${w.modCols}:${w.modRows}`;
+    const presets = MODULE_PRESETS.some(([c, r]) => c === w.modCols && r === w.modRows) ? MODULE_PRESETS : [...MODULE_PRESETS, [w.modCols, w.modRows]].sort((a, b) => a[0] * a[1] - b[0] * b[1]);
+    const allow = cached(allowKey, () => presets.map(([mc, mr]) => ({ mc, mr, um: allowableWarpUm({ shape: w.testShape, rows, cols, modRows: mr, modCols: mc, stepUm: mc * mr > 1 ? w.stepUm : 0, strokeMm: w.strokeMm, maxCompMm: w.maxCompMm }) })));
+    const allowOf = (mc, mr) => allow.find((a) => a.mc === mc && a.mr === mr)?.um;
+    const um = (x) => (Number.isFinite(x) ? `${int(x)} µm` : '제한 없음');
+    const maxAllow = Math.max(...allow.map((a) => (Number.isFinite(a.um) ? a.um : 0)), w.testWarpUm, 1);
+    const sock = [res.mono, res.modular];
+    const name = (x) => (x.modRows * x.modCols === 1 ? '일체형' : `모듈형 ${x.modCols} × ${x.modRows}`);
+    const pat = (x) => PATTERN_INFO[classifyPattern(x.cres).pattern].label;
+    const pats = cached(`pat:${key}`, () => sock.map(pat));
+    const sNeed = minStrokeFor(SPEC.internal);
+    const cell = (v, bad) => `<td class="${bad ? 'bad' : ''}">${v}</td>`;
+    const metric = [
+      ['압축량 범위 [µm]', (x) => cell(int(x.stats.rangeUm))],
+      ['최소 ~ 최대 압축량 [mm]', (x) => cell(`${x.stats.sMin.toFixed(3)} ~ ${x.stats.sMax.toFixed(3)}`, x.stats.sMin < sNeed || x.stats.sMax > w.maxCompMm)],
+      ['최대 CRES [mΩ]', (x) => cell(f1(x.stats.maxCres), x.stats.maxCres > SPEC.usl)],
+      [`내부 기준 ${f1(SPEC.internal)} mΩ 초과 [핀]`, (x) => cell(int(x.stats.overInternal), x.stats.overInternal > 0)],
+      [`USL ${f1(SPEC.usl)} mΩ 초과 [핀]`, (x) => cell(int(x.stats.overUsl), x.stats.overUsl > 0)],
+      [`과압 한계 ${w.maxCompMm} mm 초과 [핀] · 수명 리스크`, (x) => cell(int(x.stats.overComp), x.stats.overComp > 0)],
+      ['교체 대상 모듈 [개 / 전체 개]', (x) => cell(`${x.stats.riskModules} / ${x.stats.modules}`, x.stats.riskModules > 0)],
+      [`1차 합격률 [%] · 패키지 ${int(w.packages)}개 모의`, (x) => cell(pct(x.fpy), x.fpy < 0.95)],
+      ['허용 휨 [µm] · 보정이 맞을 때', (x) => cell(um(allowOf(x.modCols, x.modRows)))],
+      ['핀 맵 패턴 판정 (A 화면 규칙)', (x, i) => cell(pats[i])],
+    ];
+    const basisLabel = (b) => (b === 'test' ? `시험 온도 ${w.testTempC} ℃ 휨` : '상온 25 ℃ 휨');
+    const altBasis = w.calBasis === 'test' ? 'room' : 'test';
+    const mono = res.mono;
+    const mod = res.modular;
+    const sentences = [
+      `시험 온도 ${w.testTempC} ℃에서 휨 ${int(w.testWarpUm)} µm(${SHAPE_INFO[w.testShape].label})인 ${w.widthMm} × ${w.lengthMm} mm 패키지(${int(rows * cols)}핀)를 일체형 소켓으로 누르면 압축량 범위 ${int(mono.stats.rangeUm)} µm, 과압 ${int(mono.stats.overComp)}핀 · USL 초과 ${int(mono.stats.overUsl)}핀, 1차 합격률 ${pct(mono.fpy)}입니다.`,
+      `모듈 ${w.modCols} × ${w.modRows}로 나눠 모듈별 높이를 ${w.stepUm} µm 단위로 맞추면 범위 ${int(mod.stats.rangeUm)} µm, 과압 ${int(mod.stats.overComp)}핀, 1차 합격률 ${pct(mod.fpy)}이고, 허용 휨은 ${um(allowOf(1, 1))} → ${um(allowOf(w.modCols, w.modRows))}입니다.`,
+      `같은 소켓을 ${basisLabel(altBasis)}으로 보정하면 1차 합격률은 일체형 ${pct(alt.mono.fpy)} · 모듈형 ${pct(alt.modular.fpy)}입니다. ${w.roomShape !== w.testShape ? '온도에 따라 휨 모양이 바뀌면 높이 보정이 오히려 틈을 키울 수 있어, ' : ''}보정은 실제 시험 온도에서 측정한 휨 지도로 해야 합니다.`,
+    ];
+    body = `
+  <section class="card" aria-label="발표용 요약">
+    <div class="head"><h2>발표용 요약 · 지금 입력값 기준</h2><span class="muted">숫자는 입력을 바꾸면 함께 바뀝니다 · 모든 값은 가정값으로 만든 합성 계산</span></div>
+    <ol class="summary">${sentences.map((t) => `<li>${esc(t)}</li>`).join('')}</ol>
+  </section>
+  <section class="card" aria-label="일체형과 모듈형 비교">
+    <div class="head"><h2>일체형 vs 모듈형 · 같은 패키지, 같은 누름 조건</h2><span class="muted">보정 기준: ${esc(basisLabel(w.calBasis))} · 평가: 시험 온도 휨 · 압축량은 기하 계산(산포 없음), CRES에는 핀별 산포 4% 포함</span></div>
+    <div class="scroll"><table><thead><tr><th>항목</th>${sock.map((x) => `<th>${name(x)}</th>`).join('')}</tr></thead><tbody>
+      ${metric.map(([label, fn]) => `<tr><td>${label}</td>${sock.map((x, i) => fn(x, i)).join('')}</tr>`).join('')}
+    </tbody></table></div>
+    <span class="muted">교체 대상 모듈 = 과압 한계 또는 USL을 넘는 핀이 있는 모듈 · 일체형은 소켓 전체가 1개 모듈 · 허용 휨 = 모든 핀이 내부 기준 CRES(압축량 ≥ ${sNeed.toFixed(3)} mm)와 과압 한계를 함께 지키는 가장 큰 휨</span>
+  </section>
+  <section class="card" aria-label="핀 맵">
+    <div class="head"><h2>핀 맵 · 시험 온도 ${w.testTempC} ℃ · 윗면 보기(A1 = 왼쪽 위)</h2>
+      <div class="seg" role="group" aria-label="맵 종류">
+        <button type="button" data-wv="comp" aria-pressed="${state.warpView === 'comp'}">압축량 [mm]</button>
+        <button type="button" data-wv="cres" aria-pressed="${state.warpView === 'cres'}">CRES [mΩ]</button>
+      </div>
+      <button type="button" class="btn ghost" id="toPinmap">일체형 맵을 A 화면에서 분석 →</button>
+    </div>
+    <div class="row">
+      ${sock.map((x, i) => `<div><strong style="font-size:14px">${name(x)}</strong><div class="map-wrap"><canvas class="map" id="wmap${i}" role="img" aria-label="${name(x)} ${state.warpView === 'cres' ? 'CRES' : '압축량'} 맵"></canvas></div></div>`).join('')}
+    </div>
+    ${state.warpView === 'cres'
+      ? `<div class="legend"><span>${COLOR_MIN} mΩ</span><span class="ramp"></span><span>${COLOR_MAX} mΩ</span><span><span class="swatch" style="background:#450a0a"></span> USL ${f1(SPEC.usl)} mΩ 초과</span><span>검은 선 = 모듈 경계</span></div>`
+      : `<div class="legend"><span><span class="swatch" style="background:#7c2d12;box-shadow:none"></span> 압축량 &lt; ${sNeed.toFixed(3)} mm(내부 기준 CRES 초과)</span><span class="ramp" style="background:linear-gradient(90deg,#fb923c,#f1f5f9,#a78bfa)"></span><span>덜 눌림 ← 스트로크 ${w.strokeMm} mm → 더 눌림</span><span><span class="swatch" style="background:#4c1d95;box-shadow:none"></span> 과압 한계 ${w.maxCompMm} mm 초과</span></div>`}
+  </section>
+  <section class="card" aria-label="모듈 수별 허용 휨">
+    <div class="head"><h2>모듈 수별 허용 휨 [µm] · ${esc(SHAPE_INFO[w.testShape].label)}</h2><span class="muted">보정이 맞는 최선의 경우 · 세로 선 = 지금 시험 온도 휨 ${int(w.testWarpUm)} µm · 보정 단위 ${w.stepUm} µm 반영(일체형 제외)</span></div>
+    <div class="scroll"><table><thead><tr><th>모듈 배치 [가로 × 세로]</th><th>모듈 수 [개]</th><th style="min-width:280px">허용 휨 [µm]</th></tr></thead><tbody>
+      ${allow.map((a) => { const fit = Number.isFinite(a.um) && a.um >= w.testWarpUm; const wpos = Math.min(100, (w.testWarpUm / maxAllow) * 100); return `<tr class="${fit ? '' : 'warn'}"><td>${a.mc * a.mr === 1 ? '일체형' : `${a.mc} × ${a.mr}`}${a.mc === w.modCols && a.mr === w.modRows ? ' (선택)' : ''}</td><td>${a.mc * a.mr}</td>
+        <td><div style="display:flex;align-items:center;gap:8px"><div class="bar wbar"><div style="width:${Number.isFinite(a.um) ? Math.min(100, (a.um / maxAllow) * 100) : 100}%;background:${fit ? 'var(--ok)' : 'var(--warn)'}"></div><span class="vline" style="left:${wpos}%"></span></div><span style="min-width:80px">${um(a.um)}</span></div></td></tr>`; }).join('')}
+    </tbody></table></div>
+    <p class="muted" style="margin:0">모듈 높이 보정은 모듈 안의 평균 높이 차이만 없애고 모듈 안 기울기는 남깁니다. 휨은 가장자리로 갈수록 가팔라지므로 모듈 수를 늘려도 효과가 점점 줄어듭니다.</p>
+  </section>`;
+  }
+
+  $main.innerHTML = `
+  ${header('대형 패키지 휨 · 일체형 vs 모듈형 소켓')}
+  <section class="card notice" aria-label="이 화면의 가정">
+    <p style="margin:0;font-size:13px;line-height:1.6"><strong>가정 계산입니다.</strong> AI 반도체 패키지가 커지면 휨이 커지고, 한 번에 누르는 일체형 소켓에서는 핀마다 눌리는 정도가 달라집니다. 이 화면은 <strong>"소켓을 여러 모듈로 나눠 모듈마다 높이를 따로 맞출 수 있다면"</strong>이라는 가정으로 접촉 균일도를 비교합니다. 특정 회사 제품의 구조나 실제 값이 아닙니다.</p>
+    <p class="muted mono" style="margin:0">틈[µm] = 휨 크기[µm] × 모양(u, v) · 압축량[mm] = 스트로크[mm] − (틈[µm] − 모듈 높이 설정[µm]) ÷ 1000 · CRES[mΩ] = ${MODEL_TEXT}</p>
+  </section>
+  <section class="card" aria-label="입력">
+    <div class="head"><h2>입력값</h2><span class="muted">핀 배열 ${rows ? `${int(rows)} × ${int(cols)} = ${int(rows * cols)}핀` : '–'} · 휨 크기 = 볼 끝 높이 최댓값 − 최솟값 · 입력을 바꾸면 다시 계산합니다</span>
+      <div class="controls"><div class="seg" role="group" aria-label="보정 기준">
+        <button type="button" data-basis="test" aria-pressed="${w.calBasis === 'test'}">시험 온도 휨으로 보정</button>
+        <button type="button" data-basis="room" aria-pressed="${w.calBasis === 'room'}">상온 휨으로 보정</button>
+      </div><button type="button" class="btn ghost" id="wreset">기본값으로</button></div></div>
+    <div class="wgrid">${inputs}</div>
+  </section>
+  ${body}`;
+
+  if (res) {
+    sock2Draw(res, w, testGap);
+    $main.querySelectorAll('[data-wv]').forEach((b) => b.addEventListener('click', () => { state.warpView = b.dataset.wv; render(); }));
+    $main.querySelector('#toPinmap').addEventListener('click', () => {
+      state.upload = { name: `E 화면 휨 계산 · 일체형 ${w.widthMm} × ${w.lengthMm} mm · ${SHAPE_INFO[w.testShape].label} ${w.testWarpUm} µm`, cond: `스트로크 ${w.strokeMm} mm · 시험 온도 ${w.testTempC} ℃(합성 계산)`, fromWarp: true, grid: res.mono.cres, errors: [] };
+      state.view = 'top';
+      setTab('pinmap');
+    });
+  }
+  $main.querySelectorAll('input[data-w]').forEach((el) => el.addEventListener('change', () => { state.warp[el.dataset.w] = Number(el.value); render(); }));
+  $main.querySelectorAll('select[data-shape]').forEach((el) => el.addEventListener('change', () => { state.warp[el.dataset.shape] = el.value; render(); }));
+  $main.querySelectorAll('[data-basis]').forEach((b) => b.addEventListener('click', () => { state.warp.calBasis = b.dataset.basis; render(); }));
+  $main.querySelector('#wreset').addEventListener('click', () => { state.warp = { ...DEFAULT_WARP }; render(); });
+}
+
+function sock2Draw(res, w, gap) {
+  [res.mono, res.modular].forEach((x, i) => drawHeat($main.querySelector(`#wmap${i}`), x, w, gap));
+}
+
 function render() {
   $tip.hidden = true;
-  ({ overview: renderOverview, pinmap: renderPinmap, trace: renderTrace, capa: renderCapa, mix: renderMix })[state.tab]();
+  ({ overview: renderOverview, pinmap: renderPinmap, trace: renderTrace, capa: renderCapa, mix: renderMix, warp: renderWarp })[state.tab]();
 }
 
 let resizeTimer;
-window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (state.tab === 'pinmap') render(); }, 150); });
+window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (state.tab === 'pinmap' || state.tab === 'warp') render(); }, 150); });
 render();

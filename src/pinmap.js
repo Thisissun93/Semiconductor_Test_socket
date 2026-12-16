@@ -179,6 +179,7 @@ export function classifyPattern(grid) {
   // 테두리 상자 안을 절반 이상 채우고(조밀) 한 변이 맵의 40% 미만인 덩어리만 센다.
   const hot = (r, c) => grid[r][c] !== null && grid[r][c] > med + 4 * mad;
   const seen = new Set();
+  const blobs = []; // { size, border }
   let biggest = 0;
   let hotCount = 0;
   for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) if (hot(r, c)) hotCount++;
@@ -205,8 +206,12 @@ export function classifyPattern(grid) {
     const h = y1 - y0 + 1;
     const w = x1 - x0 + 1;
     const compact = size / (h * w) >= 0.5 && Math.max(h, w) < 0.4 * Math.min(R, C);
-    if (compact) biggest = Math.max(biggest, size);
+    if (compact) blobs.push({ size, border: y0 === 0 || x0 === 0 || y1 === R - 1 || x1 === C - 1 });
   }
+  // 맵 테두리에 닿은 덩어리가 2개 이상이면(예: 휨으로 네 모서리가 함께 덜 눌림) 국부 결함이 아니라
+  // 테두리 전반의 문제로 보고 군집에서 뺀다. 테두리에 닿은 덩어리가 1개뿐이면 군집으로 센다.
+  const borderBlobs = blobs.filter((b) => b.border).length;
+  for (const b of blobs) if (!b.border || borderBlobs < 2) biggest = Math.max(biggest, b.size);
   const clusterScore = biggest >= 4 ? clamp(biggest / 16) : 0;
 
   const scores = { edge: edgeScore, center: centerScore, cluster: clusterScore, stripe: stripeScore };

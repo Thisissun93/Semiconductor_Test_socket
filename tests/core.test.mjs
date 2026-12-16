@@ -203,3 +203,13 @@ test('CAPA: 기준 처리능력이 0이면 증감률은 null', () => {
   assert.equal(b.deltaPct, null);
   assert.ok(b.delta > 0 && Number.isFinite(b.delta));
 });
+
+test('군집형: 테두리에 닿은 덩어리 1개는 군집, 네 모서리 동시(휨형)는 군집이 아님', () => {
+  const base = () => generateSocket({ pattern: 'stable', warpMm: 0.02, seed: 4 });
+  const bump = (g, cells) => { for (const [r, c] of cells) g[r][c] += 25; return g; };
+  const block = (r0, c0) => [0, 1, 2].flatMap((dr) => [0, 1, 2].map((dc) => [r0 + dr, c0 + dc]));
+  const one = bump(base(), block(0, 10)); // 윗변에 붙은 3×3 덩어리 1개
+  assert.equal(classifyPattern(one).pattern, 'cluster');
+  const corners = bump(base(), [...block(0, 0), ...block(0, 29), ...block(29, 0), ...block(29, 29)]);
+  assert.notEqual(classifyPattern(corners).pattern, 'cluster');
+});
