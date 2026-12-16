@@ -103,3 +103,24 @@ test('LLM 질문문: CT·병목·근거 기록·가정 문구 포함', () => {
   assert.ok(txt.includes('프리얼라인'));
   assert.ok(txt.includes('가정이라고 밝혀'));
 });
+
+test('리뷰 반영: id 없는 기록은 내용 기반 id — 다른 파일의 다른 기록이 겹치지 않음', () => {
+  const { id, ...a } = SAMPLE_RECORDS[0];
+  const b = { ...a, equipment: '다른 설비' };
+  const pa = parseKnowledge(JSON.stringify([a])).records[0];
+  const pb = parseKnowledge(JSON.stringify([b])).records[0];
+  assert.notEqual(pa.id, pb.id);
+  assert.equal(pa.id, parseKnowledge(JSON.stringify([a])).records[0].id, '같은 내용은 같은 id');
+  assert.match(pa.id, /^R-[0-9a-f]{8}$/);
+});
+
+test('리뷰 반영: step 이름 __proto__도 일반 키로 개선값이 반영됨', () => {
+  const { steps, errors } = parseSequenceCsv('step,unit,action,time_s\n__proto__,로봇,Pick-up,5\nB,검사,Vision,4');
+  assert.deepEqual(errors, []);
+  const ov = Object.create(null);
+  ov.__proto__ = 2;
+  const an = analyzeSequence(steps, ov);
+  close(an.ctS, 4);
+  assert.equal(an.bottleneck, '검사');
+  assert.equal(Object.prototype.afterS, undefined);
+});

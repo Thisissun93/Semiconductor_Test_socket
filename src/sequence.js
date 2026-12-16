@@ -183,6 +183,14 @@ export function validateRecord(r) {
   return e;
 }
 
+// 기록 내용으로 만든 식별자(FNV-1a). id가 없는 기록끼리도 내용이 다르면 겹치지 않고, 같은 기록은 같은 값이 된다.
+export function recordId(r) {
+  const key = [r.equipment, r.unit, r.action, r.beforeS, r.afterS, r.date, r.note].map((x) => String(x).trim()).join('|');
+  let h = 0x811c9dc5;
+  for (let i = 0; i < key.length; i++) { h ^= key.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return `R-${h.toString(16).padStart(8, '0')}`;
+}
+
 export function parseKnowledge(text) {
   let data;
   try { data = JSON.parse(text); } catch { return { records: [], errors: ['JSON 형식이 아닙니다.'] }; }
@@ -194,7 +202,7 @@ export function parseKnowledge(text) {
   arr.forEach((r, i) => {
     const e = validateRecord(r);
     if (e.length) errors.push(`${i + 1}번째 기록: ${e.join(' ')}`);
-    else records.push({ id: String(r.id || `R${i + 1}`).slice(0, 40), equipment: r.equipment.trim(), unit: r.unit.trim(), action: r.action.trim(), beforeS: r.beforeS, afterS: r.afterS, note: r.note.trim(), date: r.date, synthetic: r.synthetic === true });
+    else records.push({ id: typeof r.id === 'string' && r.id.trim() ? r.id.trim().slice(0, 40) : recordId(r), equipment: r.equipment.trim(), unit: r.unit.trim(), action: r.action.trim(), beforeS: r.beforeS, afterS: r.afterS, note: r.note.trim(), date: r.date, synthetic: r.synthetic === true });
   });
   return { records, errors };
 }
@@ -227,7 +235,7 @@ export function recommend(steps, records, { minAction = 0.5, top = 3 } = {}) {
   const order = { need: 0, watch: 1, info: 2 };
   items.sort((a, b) => order[a.level] - order[b.level] || b.unitLoad - a.unitLoad || b.timeS - a.timeS);
   // '개선 필요' 동작을 모두 과거 개선 비율만큼 줄였을 때의 예상 CT
-  const ov = {};
+  const ov = Object.create(null);
   for (const it of items) if (it.level === 'need' && it.estS) ov[it.step] = it.estS;
   const expected = Object.keys(ov).length ? analyzeSequence(steps, ov) : null;
   return { analysis: an, items, expected };

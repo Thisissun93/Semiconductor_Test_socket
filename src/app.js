@@ -6,9 +6,10 @@ import { SPEC, MODEL, LOT_DEFS, TRACE, MIX_BATCHES, MATERIAL_LOTS, RECIPES, NOW,
 import { segmentsFromEvents, mixState, recipeTargets, inputCheck, traceSocketLot, batchForSocket, forwardTrace, commonality, inventory, hoursBetween } from './genealogy.js';
 import { potLifeAt, settlingMmPerH, remixIntervalH, usableLifeH, evaluateBatch, fifoOrder, batchLoss, recommendedBatchKg, STATUS_INFO, DEFAULT_RULES, DEFAULT_SETTLE, DEFAULT_PLAN } from './potlife.js';
 import { evaluate } from './trace.js';
-import { parseSequenceCsv, analyzeSequence, improvementEffect, validateRecord, parseKnowledge, recommend, buildPrompt, SAMPLE_SEQ_A, SAMPLE_SEQ_B, SAMPLE_RECORDS } from './sequence.js';
+import { parseSequenceCsv, analyzeSequence, improvementEffect, validateRecord, parseKnowledge, recordId, recommend, buildPrompt, SAMPLE_SEQ_A, SAMPLE_SEQ_B, SAMPLE_RECORDS } from './sequence.js';
 import { SHAPE_INFO, MODULE_PRESETS, DEFAULT_WARP, LIMITS, validateWarpInput, pinGrid, compareSockets, allowableWarpUm, minStrokeFor, gapMap, moduleIndex } from './warpage.js';
 
+const KB_KEY = 'sts.kb.v1'; // state 초기화(loadKb)보다 먼저 선언해야 한다
 const $main = document.getElementById('main');
 const $tip = document.getElementById('tip');
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -61,7 +62,7 @@ const state = {
     { id: 'B', name: '설계안 B(예시 · 신규 설비)', steps: parseSequenceCsv(SAMPLE_SEQ_B).steps, drawing: null },
   ],
   equipSel: 'A',
-  seqEdits: {}, // { [설비 id]: { [step]: { afterS, note } } }
+  seqEdits: Object.create(null), // { [설비 id]: { [step]: { afterS, note } } }
   kb: loadKb(),
   placeStep: '',
   seqMsg: null, // { ok, lines }
@@ -796,7 +797,6 @@ function renderMix() {
 }
 
 // ---------- C-2. 설비 동작 분석 ----------
-const KB_KEY = 'sts.kb.v1';
 function loadKb() {
   try {
     const raw = window.localStorage.getItem(KB_KEY);
@@ -813,9 +813,10 @@ const LEVEL = { need: ['개선 필요', 'bad'], watch: ['병목 후보 · 기록
 const STATUS = { bottleneck: '병목', near: '병목 후보', ok: '여유' };
 
 function curEquip() { return state.equips.find((e) => e.id === state.equipSel) || state.equips[0]; }
-function editsOf(eq) { return (state.seqEdits[eq.id] ||= {}); }
+// 업로드한 step 이름이 __proto__ 같은 값이어도 일반 키로 다루도록 프로토타입 없는 사전을 쓴다.
+function editsOf(eq) { return (state.seqEdits[eq.id] ||= Object.create(null)); }
 function overridesOf(eq) {
-  const ov = {};
+  const ov = Object.create(null);
   for (const [k, v] of Object.entries(editsOf(eq))) if (Number.isFinite(v.afterS) && v.afterS > 0) ov[k] = v.afterS;
   return ov;
 }
@@ -943,17 +944,17 @@ function renderSeq() {
     render();
   }));
   $main.querySelectorAll('[data-note]').forEach((el) => el.addEventListener('change', () => { (editsOf(eq)[el.dataset.note] ||= {}).note = el.value; }));
-  $main.querySelector('#clearEd').addEventListener('click', () => { state.seqEdits[eq.id] = {}; render(); });
+  $main.querySelector('#clearEd').addEventListener('click', () => { state.seqEdits[eq.id] = Object.create(null); render(); });
   $main.querySelector('#saveRec').addEventListener('click', () => {
     const lines = [];
     const add = [];
     for (const st of eq.steps) {
       const e = edits[st.step];
       if (!e || !Number.isFinite(e.afterS)) continue;
-      const r = { id: `U${Date.now().toString(36)}${add.length}`, equipment: eq.name, unit: st.unit, action: st.action, beforeS: st.timeS, afterS: e.afterS, note: (e.note || '').trim(), date: today() };
+      const r = { id: '', equipment: eq.name, unit: st.unit, action: st.action, beforeS: st.timeS, afterS: e.afterS, note: (e.note || '').trim(), date: today() };
       const errs = validateRecord(r);
       if (!r.note) errs.push('조치 내용을 적어 주세요.');
-      if (errs.length) lines.push(`${st.step} ${st.action}: ${errs.join(' ')}`); else add.push(r);
+      if (errs.length) lines.push(`${st.step} ${st.action}: ${errs.join(' ')}`); else add.push({ ...r, id: recordId(r) });
     }
     if (!add.length && !lines.length) lines.push('개선 후 시간[s]과 조치 내용을 넣은 행이 없습니다.');
     state.kb.push(...add);
@@ -984,7 +985,7 @@ function renderSeq() {
     const fresh = p.records.filter((r) => !ids.has(r.id));
     state.kb.push(...fresh);
     if (fresh.length) saveKb();
-    state.seqMsg = { ok: !p.errors.length, lines: [`${fresh.length}건 추가 (같은 id ${p.records.length - fresh.length}건 건너뜀)`, ...p.errors.slice(0, 8)] };
+    state.seqMsg = { ok: !p.errors.length, lines: [`${fresh.length}건 추가 (이미 있는 기록 ${p.records.length - fresh.length}건 건너뜀)`, ...p.errors.slice(0, 8)] };
     render();
   }));
   $main.querySelector('#seqCsv').addEventListener('change', (e) => readText(e.target.files[0], (text, file) => {
