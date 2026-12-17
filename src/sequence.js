@@ -4,12 +4,26 @@
 // 설비 CT[s/개]     = 자원 부하[s/개]의 최댓값 (자원들이 동시에 도는 인덱스 방식 가정; 자원 = resource 열, 없으면 유닛)
 //                     '한 번에 1개만' 설비는 CT = 1개 처리 시간(간트 차트의 끝 시각)
 // 1개 처리 시간[s]   = 선후 관계(after)와 자원 점유를 지키는 일정의 끝 시각 (리스트 스케줄링)
+// 유닛 점유 시간[s]  = 한 유닛(스테이션)에서 첫 동작 시작 ~ 마지막 동작 끝. 유닛은 동시에 '유닛 동작 자원 qty 최솟값'개만 품으므로
+//                     인덱스 방식 설비 CT[s/개] = max(자원 부하 최댓값, 유닛 점유 시간 ÷ 유닛 수용 개수 최댓값)
 // 시간당 처리량[개/h] = 3600[s/h] ÷ 설비 CT[s/개]
 // 밸런스 효율[%]    = Σ 유닛 부하[s/개] ÷ (유닛 수[개] × 설비 CT[s/개])
 //
 // 설계 단계 권고는 LLM이 아니라 과거 개선 기록에서 이름이 비슷한 동작을 찾는 규칙 기반 검색이다.
 
 export const MAX_SEQ_ROWS = 300;
+export const STEP_TYPES = ['이동', '집기·놓기', '센서 확인', '고정 대기', '촬영', '연산', '측정', '기록·통신', '수작업', '기타'];
+export const MAX_LAG_S = 3600;
+
+// after 토큰 해석. ids: 전체 step 이름 집합(이름에 +, -, : 가 들어가도 그대로 일치하면 이름으로 본다)
+export function parseAfterToken(tok, ids) {
+  if (ids && ids.has(tok)) return { id: tok, rel: 'FS', lag: 0 };
+  const m = /^(.+?)(?::([SsFf]))?(?:([+-])(\d+(?:\.\d+)?))?$/.exec(tok);
+  if (!m) return null;
+  const lag = m[4] === undefined ? 0 : (m[3] === '-' ? -1 : 1) * Number(m[4]);
+  if (!(Math.abs(lag) <= MAX_LAG_S)) return null;
+  return { id: m[1], rel: m[2] && m[2].toUpperCase() === 'S' ? 'SS' : 'FS', lag };
+}
 export const MAX_RECORDS = 2000;
 export const NEAR_LOAD = 0.85; // 이 비율 이상이면 '병목 후보'
 
@@ -29,9 +43,14 @@ function splitCsvLine(line) {
   return out.map((s) => s.trim());
 }
 
-// 머리글: step,unit,action,time_s (필수) · qty,x_pct,y_pct,resource,after (선택)
-// resource: 동작을 실제로 하는 자원(예: 여러 유닛을 오가는 이송 로봇). 비우면 unit과 같다. qty는 자원 기준.
-// after: 먼저 끝나야 하는 step(; 로 여러 개). after 열이 아예 없으면 파일 순서대로 앞 동작이 끝나야 시작한다.
+// 머리글: step,unit,action,time_s (필수) · qty,x_pct,y_pct,resource,after,type,mode (선택)
+// unit: 부품이 머무는 스테이션(투입부·정렬부·검사부 등). resource: 동작을 실제로 하는 축·장치(로봇 X축, 진공 밸브, 카메라 등).
+//   resource를 비우면 unit과 같다. qty는 resource 기준(같은 장치 수).
+// after: 선행 조건(; 로 여러 개). after 열이 아예 없으면 파일 순서대로 앞 동작이 끝나야 시작한다.
+//   D3        D3이 끝난 뒤 시작(끝-시작)
+//   D3+0.2    D3이 끝나고 0.2 s 뒤 시작 / D3-0.15  D3이 끝나기 0.15 s 전에 시작(겹침, 모션 블렌딩)
+//   D3:S      D3이 시작할 때 같이 시작(시작-시작) / D3:S+0.1  D3 시작 0.1 s 뒤 시작
+// type: 동작 분류(STEP_TYPES). mode: 자동 | 수작업 (type이 수작업이면 수작업).
 export function parseSequenceCsv(text) {
   const errors = [];
   const lines = String(text).replace(/^﻿/, '').split(/\r?\n/);
@@ -54,7 +73,11 @@ export function parseSequenceCsv(text) {
     const action = get('action');
     const timeS = Number(get('time_s'));
     const resource = get('resource') || unit;
+    const type = get('type');
+    const modeRaw = get('mode');
     const rowErr = [];
+    if (type && !STEP_TYPES.includes(type)) rowErr.push(`type은 ${STEP_TYPES.join('·')} 중 하나여야 합니다`);
+    if (modeRaw && modeRaw !== '자동' && modeRaw !== '수작업') rowErr.push('mode는 자동 또는 수작업이어야 합니다');
     if (resource.length > 60) rowErr.push('resource는 60자 이하여야 합니다');
     if (!step) rowErr.push('step이 비어 있습니다');
     else if (seen.has(step)) rowErr.push(`step '${step}'이 중복입니다`);
@@ -87,11 +110,18 @@ export function parseSequenceCsv(text) {
     const row = { step, unit, action, timeS, qty, x, y };
     if (resource !== unit) row.resource = resource;
     if (after) row.after = after;
+    if (type) row.type = type;
+    if (modeRaw === '수작업' || type === '수작업') row.mode = '수작업';
     steps.push(row);
   }
   if (hasAfter && !errors.length) {
     const ids = new Set(steps.map((x) => x.step));
-    for (const st of steps) for (const a of st.after) if (!ids.has(a)) errors.push(`step '${st.step}'의 after '${a}'를 찾을 수 없습니다`);
+    for (const st of steps) for (const a of st.after) {
+      const r = parseAfterToken(a, ids);
+      if (!r) errors.push(`step '${st.step}'의 after '${a}' 형식이 잘못됐습니다(예: D3, D3+0.2, D3-0.1, D3:S, D3:S+0.1 · 지연 ±${MAX_LAG_S} s 이내)`);
+      else if (!ids.has(r.id)) errors.push(`step '${st.step}'의 after '${a}'를 찾을 수 없습니다${/[:+-]/.test(a) ? '(형식 예: D3, D3+0.2, D3-0.1, D3:S, D3:S+0.1)' : ''}`);
+      else if (r.id === st.step) errors.push(`step '${st.step}'의 after에 자기 자신이 있습니다`);
+    }
     if (!errors.length) { try { schedule(steps); } catch (err) { errors.push(err.message); } }
   }
   if (!steps.length && !errors.length) errors.push('동작 행이 없습니다.');
@@ -106,10 +136,15 @@ const timeOf = (s, overrides) => (Object.prototype.hasOwnProperty.call(overrides
 // 반환: 동작별 시작·끝[s], 1개 처리 시간[s], 임계 경로(끝 시각을 정한 동작 사슬)
 export function schedule(steps, overrides = {}) {
   const idx = new Map(steps.map((s, i) => [s.step, i]));
-  const preds = steps.map((s, i) => (s.after ? s.after.map((a) => { if (!idx.has(a)) throw new Error(`step '${s.step}'의 after '${a}'를 찾을 수 없습니다`); return idx.get(a); }) : i > 0 ? [i - 1] : []));
+  const ids = new Set(idx.keys());
+  const preds = steps.map((s, i) => (s.after ? s.after.map((a) => {
+    const r = parseAfterToken(a, ids);
+    if (!r || !idx.has(r.id)) throw new Error(`step '${s.step}'의 after '${a}'를 찾을 수 없습니다`);
+    return { j: idx.get(r.id), rel: r.rel, lag: r.lag };
+  }) : i > 0 ? [{ j: i - 1, rel: 'FS', lag: 0 }] : []));
   const indeg = preds.map((p) => p.length);
   const succ = steps.map(() => []);
-  preds.forEach((p, i) => p.forEach((j) => succ[j].push(i)));
+  preds.forEach((p, i) => p.forEach(({ j }) => succ[j].push(i)));
   const ready = [];
   indeg.forEach((d, i) => { if (d === 0) ready.push(i); });
   const order = [];
@@ -133,16 +168,32 @@ export function schedule(steps, overrides = {}) {
     const sl = slots.get(key).reduce((a, b) => (b.free < a.free ? b : a));
     let readyAt = 0;
     let by = -1;
-    for (const j of preds[i]) if (by < 0 || out[j].end > readyAt) { readyAt = out[j].end; by = j; } // 가장 늦게 끝나는 선행 동작
+    for (const { j, rel, lag } of preds[i]) {
+      const at = Math.max(0, (rel === 'SS' ? out[j].start : out[j].end) + lag);
+      if (by < 0 || at > readyAt) { readyAt = at; by = j; } // 가장 늦게 풀리는 선행 조건
+    }
     const start = Math.max(readyAt, sl.free);
-    const cause = sl.free > readyAt && sl.last >= 0 ? { kind: 'resource', from: sl.last } : by >= 0 ? { kind: 'after', from: by } : null;
-    out[i] = { step: s.step, unit: s.unit, resource: key, action: s.action, start, end: start + t, timeS: t, waitS: start - readyAt, cause, critical: false };
+    const byRel = by >= 0 ? preds[i].find((x) => x.j === by).rel : null;
+    const cause = sl.free > readyAt && sl.last >= 0 ? { kind: 'resource', from: sl.last, rel: 'FS' } : by >= 0 ? { kind: 'after', from: by, rel: byRel } : null;
+    out[i] = { step: s.step, unit: s.unit, resource: key, action: s.action, type: s.type || '', mode: s.mode || '자동', start, end: start + t, timeS: t, waitS: start - readyAt, cause, critical: false };
     sl.free = start + t;
     sl.last = i;
   }
+  // 임계 경로: 끝 시각이 가장 늦은 동작에서 거슬러 올라간다.
+  //  - 끝-시작(자원 대기 포함) 연결: 앞 동작의 '끝'이 뒤 동작 시작을 정함 → 앞 동작은 임계. 기여 시간 = min(끝, 뒤 동작 시작) − 시작(겹친 부분은 빼고)
+  //  - 시작-시작 연결: 앞 동작의 '시작'만 영향 → 앞 동작은 임계 아님(기여 0), 그 앞 원인은 계속 따라감
   let last = out.reduce((a, b, i) => (b.end > out[a].end ? i : a), 0);
   const makespan = out[last].end;
-  for (let guard = 0; last >= 0 && guard <= steps.length; guard++) { out[last].critical = true; last = out[last].cause ? out[last].cause.from : -1; }
+  for (const o of out) o.criticalS = 0;
+  let viaStart = false;
+  let nextStart = makespan;
+  for (let guard = 0; last >= 0 && guard <= steps.length; guard++) {
+    const o = out[last];
+    if (!viaStart) { o.critical = true; o.criticalS = Math.max(0, Math.min(o.end, nextStart) - o.start); }
+    nextStart = o.start;
+    viaStart = !!o.cause && o.cause.rel === 'SS';
+    last = o.cause ? o.cause.from : -1;
+  }
   return { items: out, makespan, resourceWaitS: out.reduce((a, x) => a + x.waitS, 0) };
 }
 
@@ -163,16 +214,44 @@ export function analyzeSequence(steps, overrides = {}, { pipeline = true } = {})
   for (const u of units) u.loadS = u.rawS / u.qty;
   const bn = units.reduce((a, b) => (b.loadS > a.loadS ? b : a));
   const sched = schedule(steps, overrides);
-  const ctS = pipeline ? bn.loadS : Math.max(bn.loadS, sched.makespan);
+  // 유닛 점유 시간: 부품 1개가 그 유닛에 머무는 시간(유닛은 한 번에 1개만 품는다고 가정)
+  const spanMap = new Map();
+  for (const it of sched.items) {
+    const sp = spanMap.get(it.unit) || { unit: it.unit, start: Infinity, end: -Infinity };
+    sp.start = Math.min(sp.start, it.start);
+    sp.end = Math.max(sp.end, it.end);
+    spanMap.set(it.unit, sp);
+  }
+  // 유닛이 동시에 품을 수 있는 부품 수 = 그 유닛 동작들이 쓰는 자원 qty의 최솟값(모든 장치가 2벌이면 2개)
+  const unitCap = new Map();
+  for (const st of steps) unitCap.set(st.unit, Math.min(unitCap.get(st.unit) ?? Infinity, st.qty || 1));
+  const unitSpans = [...spanMap.values()].map((sp) => { const cap = unitCap.get(sp.unit) || 1; return { ...sp, cap, spanS: sp.end - sp.start, perPartS: (sp.end - sp.start) / cap }; });
+  const bnSpan = unitSpans.reduce((a, b) => (b.perPartS > a.perPartS ? b : a));
+  const ctBy = !pipeline ? { kind: 'part', name: '1개 처리 시간' } : bnSpan.perPartS > bn.loadS + 1e-9 ? { kind: 'unit', name: bnSpan.unit } : { kind: 'resource', name: bn.unit };
+  const ctS = pipeline ? Math.max(bn.loadS, bnSpan.perPartS) : Math.max(bn.loadS, sched.makespan);
+  // 동작 분류별 시간(전체·임계 경로)
+  const byType = {};
+  for (const it of sched.items) {
+    const k = it.mode === '수작업' ? '수작업' : it.type || '미분류';
+    const o = (byType[k] ||= { totalS: 0, criticalS: 0, count: 0 });
+    o.totalS += it.timeS; o.count++;
+    o.criticalS += it.criticalS;
+  }
   for (const u of units) {
     u.load = u.loadS / ctS;
-    u.status = u === bn ? 'bottleneck' : u.load >= NEAR_LOAD ? 'near' : 'ok';
+    u.status = ctBy.kind === 'resource' && u === bn ? 'bottleneck' : u.load >= NEAR_LOAD ? 'near' : 'ok';
   }
-  const bnStep = bn.steps.reduce((a, b) => (b.timeS > a.timeS ? b : a));
+  for (const sp of unitSpans) {
+    sp.load = sp.perPartS / ctS;
+    sp.status = ctBy.kind === 'unit' && sp.unit === ctBy.name ? 'bottleneck' : sp.load >= NEAR_LOAD ? 'near' : 'ok';
+  }
+  const bnPool = ctBy.kind === 'unit' ? units.flatMap((u) => u.steps).filter((x) => x.unit === ctBy.name) : bn.steps;
+  const bnStep = bnPool.reduce((a, b) => (b.timeS > a.timeS ? b : a));
   return {
-    units, ctS, uph: 3600 / ctS, bottleneck: bn.unit, bottleneckStep: bnStep.step,
+    units, ctS, uph: 3600 / ctS, bottleneck: ctBy.kind === 'unit' ? ctBy.name : bn.unit, bottleneckStep: bnStep.step,
     balance: units.reduce((a, u) => a + u.loadS, 0) / (units.length * ctS),
     makespanS: sched.makespan, schedule: sched.items, resourceWaitS: sched.resourceWaitS, pipeline,
+    unitSpans, ctBy, byType,
   };
 }
 
@@ -191,7 +270,7 @@ export function improvementEffect(steps, overrides, opts = {}) {
 // 같은 동작을 부르는 말이 현장마다 달라서(Align·얼라인·정렬) 작은 동의어 묶음을 둔다.
 export const SYNONYMS = {
   align: ['align', '얼라인', '정렬', '위치보정', 'prealign', '프리얼라인'],
-  vision: ['vision', '비전', '영상', '카메라', 'inspection camera'],
+  vision: ['vision', '비전', '영상', '카메라', '촬영', 'inspection camera'],
   pickup: ['pickup', 'pick', '픽업', '흡착', '집기'],
   putdown: ['putdown', 'place', '안착', '풋다운', '내려놓기', '놓기'],
   cres: ['cres', '접촉저항', '저항측정', '저항검사'],
@@ -238,7 +317,15 @@ export function nameSimilarity(a, b) {
 
 // ---------- 개선 기록 ----------
 const STR_MAX = 500;
-export function validateRecord(r) {
+const NAME_MAX = 60;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const isRealDate = (d) => DATE_RE.test(d) && !Number.isNaN(Date.parse(`${d}T00:00:00Z`)) && new Date(`${d}T00:00:00Z`).toISOString().slice(0, 10) === d;
+
+// 개선 기록 필드
+//  equipment·unit·action·note·beforeS·afterS·date(기록일) — 필수
+//  owner(조치 담당자)·actionDate(조치 일자)·workHours(작업 시간[h]) — 새 기록은 필수(requireAudit), 예전 기록은 비어 있어도 읽음
+//  vendor(업체명) — 선택(사내 조치면 비움)
+export function validateRecord(r, { requireAudit = false } = {}) {
   const e = [];
   if (!r || typeof r !== 'object') return ['기록 형식이 아닙니다.'];
   for (const k of ['equipment', 'unit', 'action', 'note']) {
@@ -248,13 +335,33 @@ export function validateRecord(r) {
   if (typeof r.note === 'string' && r.note.trim().length > 0 && r.note.trim().length < 5) e.push('조치 내용은 5자 이상 적어 주세요.');
   if (!(Number.isFinite(r.beforeS) && r.beforeS > 0)) e.push('개선 전 시간[s]은 0보다 커야 합니다.');
   if (!(Number.isFinite(r.afterS) && r.afterS > 0)) e.push('개선 후 시간[s]은 0보다 커야 합니다.');
-  if (typeof r.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(r.date)) e.push('날짜는 YYYY-MM-DD 형식이어야 합니다.');
+  if (typeof r.date !== 'string' || !isRealDate(r.date)) e.push('날짜는 YYYY-MM-DD 형식이어야 합니다.');
+  const has = (k) => r[k] !== undefined && r[k] !== null && r[k] !== '';
+  if (requireAudit || has('owner')) { if (typeof r.owner !== 'string' || !r.owner.trim()) e.push('조치 담당자를 적어 주세요.'); else if (r.owner.length > NAME_MAX) e.push(`조치 담당자는 ${NAME_MAX}자 이하여야 합니다.`); }
+  if (requireAudit || has('actionDate')) {
+    if (typeof r.actionDate !== 'string' || !isRealDate(r.actionDate)) e.push('조치 일자는 YYYY-MM-DD 형식이어야 합니다.');
+    else if (typeof r.date === 'string' && isRealDate(r.date) && r.actionDate > r.date) e.push('조치 일자가 기록일보다 늦을 수 없습니다.');
+  }
+  if (requireAudit || has('workHours')) { if (!(Number.isFinite(r.workHours) && r.workHours > 0 && r.workHours <= 1000)) e.push('작업 시간[h]은 0 초과 1,000 이하여야 합니다.'); }
+  if (has('vendor') && (typeof r.vendor !== 'string' || r.vendor.length > NAME_MAX)) e.push(`업체명은 ${NAME_MAX}자 이하 글자여야 합니다.`);
   return e;
+}
+
+// 이력 검색: 글자(설비·유닛·동작·조치·담당자·업체), 조치 일자(없으면 기록일) 기간
+export function filterRecords(records, { q = '', from = '', to = '' } = {}) {
+  const words = String(q).toLowerCase().split(/\s+/).filter(Boolean);
+  return records.filter((r) => {
+    const day = r.actionDate || r.date;
+    if (from && day < from) return false;
+    if (to && day > to) return false;
+    const hay = [r.equipment, r.unit, r.action, r.note, r.owner, r.vendor].filter(Boolean).join(' ').toLowerCase();
+    return words.every((w) => hay.includes(w));
+  });
 }
 
 // 기록 내용으로 만든 식별자(FNV-1a). id가 없는 기록끼리도 내용이 다르면 겹치지 않고, 같은 기록은 같은 값이 된다.
 export function recordId(r) {
-  const key = [r.equipment, r.unit, r.action, r.beforeS, r.afterS, r.date, r.note].map((x) => String(x).trim()).join('|');
+  const key = [r.equipment, r.unit, r.action, r.beforeS, r.afterS, r.date, r.note, r.owner ?? '', r.actionDate ?? '', r.vendor ?? '', r.workHours ?? ''].map((x) => String(x).trim()).join('|');
   let h = 0x811c9dc5;
   for (let i = 0; i < key.length; i++) { h ^= key.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
   return `R-${h.toString(16).padStart(8, '0')}`;
@@ -271,7 +378,14 @@ export function parseKnowledge(text) {
   arr.forEach((r, i) => {
     const e = validateRecord(r);
     if (e.length) errors.push(`${i + 1}번째 기록: ${e.join(' ')}`);
-    else records.push({ id: typeof r.id === 'string' && r.id.trim() ? r.id.trim().slice(0, 40) : recordId(r), equipment: r.equipment.trim(), unit: r.unit.trim(), action: r.action.trim(), beforeS: r.beforeS, afterS: r.afterS, note: r.note.trim(), date: r.date, synthetic: r.synthetic === true });
+    else {
+      const rec = { id: typeof r.id === 'string' && r.id.trim() ? r.id.trim().slice(0, 40) : recordId(r), equipment: r.equipment.trim(), unit: r.unit.trim(), action: r.action.trim(), beforeS: r.beforeS, afterS: r.afterS, note: r.note.trim(), date: r.date, synthetic: r.synthetic === true };
+      if (r.owner) rec.owner = r.owner.trim();
+      if (r.actionDate) rec.actionDate = r.actionDate;
+      if (r.vendor) rec.vendor = r.vendor.trim();
+      if (Number.isFinite(r.workHours)) rec.workHours = r.workHours;
+      records.push(rec);
+    }
   });
   return { records, errors };
 }
@@ -280,7 +394,7 @@ export function parseKnowledge(text) {
 // 동작마다 과거 기록을 찾는다: 점수 = 0.75 × 동작 이름 유사도 + 0.25 × 유닛 이름 유사도 (동작 유사도 0.5 미만은 제외)
 // 등급: 개선 필요 = 병목·병목 후보 유닛의 동작 + 과거 기록 있음 / 병목 후보(기록 없음) = 병목 유닛의 가장 긴 동작 / 참고 = 기록만 있음
 // pipeline = false('한 번에 1개만')면 CT = 1개 처리 시간이므로, 병목 자원 대신 임계 경로 위 동작을 개선 대상으로 본다.
-export function recommend(steps, records, { minAction = 0.5, top = 3, pipeline = true } = {}) {
+export function recommend(steps, records, { minAction = 0.5, top = 3, pipeline = true, minInfo = 0.75 } = {}) {
   const an = analyzeSequence(steps, {}, { pipeline });
   const critical = an.schedule.filter((x) => x.critical);
   const onCritical = new Set(critical.map((x) => x.step));
@@ -303,15 +417,17 @@ export function recommend(steps, records, { minAction = 0.5, top = 3, pipeline =
     }
     matches.sort((a, b) => b.score - a.score || a.r.afterS / a.r.beforeS - b.r.afterS / b.r.beforeS);
     matches.length = Math.min(matches.length, top);
-    const hot = pipeline ? u.status !== 'ok' : onCritical.has(s.step);
+    const sp = an.unitSpans.find((x) => x.unit === s.unit);
+    const hot = pipeline ? u.status !== 'ok' || sp.status !== 'ok' : onCritical.has(s.step);
     let level = null;
     if (hot && matches.length) level = 'need';
     else if (s.step === (pipeline ? an.bottleneckStep : longestCritical)) level = 'watch';
-    else if (matches.length) level = 'info';
+    else if (matches.length && matches[0].score >= minInfo) level = 'info'; // 병목과 무관한 참고는 유닛까지 비슷할 때만
     if (!level) continue;
     const best = matches[0];
     const estS = best ? s.timeS * Math.min(1, best.r.afterS / best.r.beforeS) : null;
-    items.push({ step: s.step, unit: resOf(s), action: s.action, timeS: s.timeS, unitLoad: u.load, unitStatus: u.status, level, matches, estS });
+    const worse = sp.load > u.load ? sp : u;
+    items.push({ step: s.step, unit: resOf(s), station: s.unit, action: s.action, timeS: s.timeS, unitLoad: worse.load, unitStatus: worse.status, level, matches, estS });
   }
   const order = { need: 0, watch: 1, info: 2 };
   items.sort((a, b) => order[a.level] - order[b.level] || b.unitLoad - a.unitLoad || b.timeS - a.timeS);
@@ -320,6 +436,45 @@ export function recommend(steps, records, { minAction = 0.5, top = 3, pipeline =
   for (const it of items) if (it.level === 'need' && it.estS) ov[it.step] = it.estS;
   const expected = Object.keys(ov).length ? analyzeSequence(steps, ov, { pipeline }) : null;
   return { analysis: an, items, expected };
+}
+
+// ---------- 설계 점검(규칙) ----------
+// 과거 기록이 없어도 Sequence 구조만으로 찾는 개선 후보. 효과는 해당 시간을 바꿔 다시 분석한 값(추정이 아님).
+//  ① 고정 대기·수작업: 시간을 0으로 두었을 때 CT[s/개]·1개 처리 시간[s]이 얼마나 줄어드는지
+//  ② 유닛 점유가 CT를 정하면: 그 유닛 점유 시간 중 측정·연산(본 작업) 비율과, 유닛을 2개로 늘렸을 때(셔틀·nest 이중화) CT
+export function designChecks(steps, { pipeline = true } = {}) {
+  const base = analyzeSequence(steps, {}, { pipeline });
+  const items = [];
+  for (const st of steps) {
+    const manual = st.mode === '수작업' || st.type === '수작업';
+    if (st.type !== '고정 대기' && !manual) continue;
+    const ov = Object.create(null);
+    ov[st.step] = 1e-6;
+    const an = analyzeSequence(steps, ov, { pipeline });
+    const dCt = base.ctS - an.ctS;
+    const dLead = base.makespanS - an.makespanS;
+    items.push({
+      kind: manual ? 'manual' : 'dwell', step: st.step, station: st.unit, resource: resOf(st), action: st.action, timeS: st.timeS, ctGainS: dCt, leadGainS: dLead,
+      advice: manual ? '수작업 → 자동 공급·교체(예: 트레이 자동 교체) 검토' : '고정 대기 → 센서 확인·실측 근거로 단축 검토',
+    });
+  }
+  items.sort((a, b) => b.ctGainS - a.ctGainS || b.leadGainS - a.leadGainS);
+  let station = null;
+  if (base.ctBy.kind === 'unit') {
+    const sp = base.unitSpans.find((x) => x.unit === base.ctBy.name);
+    const inUnit = base.schedule.filter((x) => x.unit === sp.unit);
+    // 본 작업 시간 = 측정·연산 구간의 합집합 길이(동시에 도는 측정은 한 번만 센다)
+    const iv = inUnit.filter((x) => x.type === '측정' || x.type === '연산').map((x) => [x.start, x.end]).sort((p, q) => p[0] - q[0]);
+    let coreS = 0;
+    let cur = null;
+    for (const [a0, b0] of iv) { if (!cur || a0 > cur[1]) { if (cur) coreS += cur[1] - cur[0]; cur = [a0, b0]; } else cur[1] = Math.max(cur[1], b0); }
+    if (cur) coreS += cur[1] - cur[0];
+    const maxLoad = Math.max(...base.units.map((u) => u.loadS));
+    const otherSpan = Math.max(0, ...base.unitSpans.filter((x) => x.unit !== sp.unit).map((x) => x.perPartS));
+    const doubledCt = Math.max(maxLoad, otherSpan, sp.spanS / (sp.cap * 2));
+    station = { unit: sp.unit, spanS: sp.spanS, cap: sp.cap, coreS, coreShare: sp.spanS > 0 ? coreS / sp.spanS : 0, doubledCt, nextLimit: doubledCt === maxLoad ? '자원 부하' : doubledCt === otherSpan ? '다른 유닛 점유' : '같은 유닛(2개)' };
+  }
+  return { base, items, station };
 }
 
 const fmt = (x) => (Math.round(x * 10) / 10).toString();
@@ -343,7 +498,7 @@ export function buildPrompt(equipName, steps, rec) {
   if (!used.length) lines.push('- 없음');
   for (const it of used) {
     lines.push(`- ${it.unit} / ${it.action} ${fmt(it.timeS)} s:`);
-    for (const m of it.matches) lines.push(`  · ${m.r.equipment} ${m.r.unit}/${m.r.action} ${fmt(m.r.beforeS)} → ${fmt(m.r.afterS)} s (${m.r.date}) 조치: ${m.r.note}`);
+    for (const m of it.matches) lines.push(`  · ${m.r.equipment} ${m.r.unit}/${m.r.action} ${fmt(m.r.beforeS)} → ${fmt(m.r.afterS)} s (조치 ${m.r.actionDate || m.r.date}${m.r.owner ? ` · ${m.r.owner}` : ''}${m.r.vendor ? ` · ${m.r.vendor}` : ''}) 조치: ${m.r.note}`);
   }
   lines.push('', '질문: 1) 설계 단계에서 먼저 바꿔야 할 동작과 이유 2) 과거 조치를 이 설비에 적용할 때의 위험 3) 조치 후 예상 CT[s/개]와 다음 병목 유닛. 기록에 없는 수치는 가정이라고 밝혀 주세요.');
   return lines.join('\n');
@@ -380,10 +535,58 @@ C7,전기 검사,도통 검사,3,1,테스터,C6
 C8,언로더,Put-down(양품 트레이),4,1,이송 로봇,C7
 C9,비전,렌즈 에어 블로,2,1,비전 카메라,C4`;
 
+// 세분화 예시(합성): 러버 소켓 최종 검사기. 축·장치 단위 자원, 동시 동작(:S), 겹침(−), 지연(+), 동작 분류·수작업.
+// 유닛 = 부품이 머무는 스테이션, 자원 = 실제로 움직이는 축·장치.
+export const SAMPLE_SEQ_D = `step,unit,action,time_s,qty,resource,after,type,mode
+D01,투입부,투입 컨베이어 이송,1.2,1,투입 컨베이어,,이동,
+D02,투입부,투입 위치 도착 센서 확인,0.1,1,투입 컨베이어,D01,센서 확인,
+D03,이송부,로봇 X축 투입 위치 이동,0.8,1,이송 로봇 X축,D01:S,이동,
+D04,이송부,로봇 Z축 하강(픽업),0.4,1,이송 로봇 Z축,D02;D03,이동,
+D05,이송부,픽커 진공 ON,0.05,1,픽커 진공,D04-0.05,집기·놓기,
+D06,이송부,진공 도달 고정 대기,0.3,1,픽커 진공,D05,고정 대기,
+D07,이송부,로봇 Z축 상승,0.4,1,이송 로봇 Z축,D06,이동,
+D08,이송부,로봇 X축 정렬부 이동,0.9,1,이송 로봇 X축,D07-0.15,이동,
+D09,이송부,로봇 Z축 하강(안착),0.4,1,이송 로봇 Z축,D08,이동,
+D10,이송부,진공 OFF·파기 블로,0.2,1,픽커 진공,D09,집기·놓기,
+D11,이송부,로봇 Z축 상승,0.4,1,이송 로봇 Z축,D10,이동,
+D12,이송부,로봇 X축 대기 위치 복귀,0.6,1,이송 로봇 X축,D11-0.1,이동,
+D13,정렬부,정렬 클램프 전진,0.5,1,정렬 클램프,D10,이동,
+D14,정렬부,클램프 전진 센서 확인,0.1,1,정렬 클램프,D13,센서 확인,
+D15,정렬부,1차 위치 촬영,0.15,1,비전 카메라,D14;D11,촬영,
+D16,정렬부,위치 보정량 연산,0.35,1,비전 PC,D15,연산,
+D17,정렬부,θ·XY 보정 이동,0.6,1,정렬 스테이지,D16,이동,
+D18,정렬부,정착 고정 대기(진동 감쇠),0.3,1,정렬 스테이지,D17,고정 대기,
+D19,정렬부,2차 확인 촬영,0.15,1,비전 카메라,D18,촬영,
+D20,정렬부,정렬 판정 연산,0.3,1,비전 PC,D19,연산,
+D21,정렬부,외관 촬영(상면 조명),0.2,1,비전 카메라,D19,촬영,
+D22,정렬부,외관 판정 연산,0.5,1,비전 PC,D21,연산,
+D23,정렬부,정렬 클램프 후진,0.4,1,정렬 클램프,D20,이동,
+D24,검사부,셔틀 검사 위치 이송,1.0,1,검사 셔틀,D23;D21,이동,
+D25,검사부,프레스 Z축 고속 하강,0.5,1,프레스 Z축,D24-0.2,이동,
+D26,검사부,프레스 저속 접근·접촉,0.4,1,프레스 Z축,D25,이동,
+D27,검사부,접촉 안정화 고정 대기,1.0,1,프레스 Z축,D26,고정 대기,
+D28,검사부,CRES 측정 구역 1,3.0,1,테스터,D27,측정,
+D29,검사부,CRES 측정 구역 2,3.0,1,테스터,D28,측정,
+D30,검사부,도통(Open/Short) 검사,1.5,1,테스터,D29,측정,
+D31,검사부,측정값 저장·판정,0.4,1,검사 PC,D30,기록·통신,
+D32,검사부,프레스 Z축 상승,0.6,1,프레스 Z축,D30,이동,
+D33,검사부,셔틀 배출 위치 복귀,1.0,1,검사 셔틀,D32,이동,
+D34,배출부,언로더 X축 셔틀 위치 이동,0.7,1,언로더 X축,D33:S,이동,
+D35,배출부,언로더 Z축 하강,0.4,1,언로더 Z축,D33;D34,이동,
+D36,배출부,언로더 진공 ON·도달 확인,0.35,1,언로더 진공,D35-0.05,센서 확인,
+D37,배출부,언로더 Z축 상승,0.4,1,언로더 Z축,D36,이동,
+D38,배출부,판정 결과 수신,0.05,1,검사 PC,D31,기록·통신,
+D39,배출부,분류 위치로 X축 이동,0.9,1,언로더 X축,D37-0.1;D38;D22,이동,
+D40,배출부,Z축 하강·진공 OFF(놓기),0.6,1,언로더 Z축,D39,집기·놓기,
+D41,배출부,언로더 Z축 상승,0.4,1,언로더 Z축,D40,이동,
+D42,분류부,분류 트레이 적재 센서 확인,0.2,1,분류 컨베이어,D40,센서 확인,
+D43,분류부,양품 트레이 교체(25개마다 · 개당 환산),1.2,1,작업자,D42,수작업,수작업
+D44,배출부,언로더 X축 대기 위치 복귀,0.7,1,언로더 X축,D41-0.1,이동,`;
+
 export const SAMPLE_RECORDS = [
-  { id: 'K1', equipment: '소켓 검사기 A-1(합성)', unit: '정렬', action: 'Align', beforeS: 11, afterS: 6, date: '2026-08-12', synthetic: true, note: '카메라 2회 촬영 후 보정 → 이송 중 프리얼라인 + 1회 촬영으로 변경, 보정 반복 상한 3회 → 1회' },
-  { id: 'K2', equipment: '소켓 검사기 A-1(합성)', unit: '이송 로봇', action: 'Put-down', beforeS: 4, afterS: 2.5, date: '2026-08-20', synthetic: true, note: 'Z축 고속→저속 전환 위치를 제품 상면 2 mm 위로 조정, 진공 해제 고정 대기 0.5 s → 진공 센서 확인 방식' },
-  { id: 'K3', equipment: '소켓 검사기 A-2(합성)', unit: '전기 검사', action: 'CRES 검사', beforeS: 9, afterS: 6, date: '2026-09-03', synthetic: true, note: '측정 채널 확장으로 2구역 동시 측정, 접촉 안정화 대기 1.0 s → 0.4 s(접촉저항 안정 시간 측정값 근거)' },
-  { id: 'K4', equipment: '소켓 검사기 A-2(합성)', unit: '비전', action: 'Vision', beforeS: 6, afterS: 4, date: '2026-09-15', synthetic: true, note: '조명 안정화 고정 대기 삭제, 노출 시간 최적화(밝기 판정 기준 재설정)' },
-  { id: 'K5', equipment: '소켓 검사기 A-1(합성)', unit: '이송 로봇', action: 'Pick-up', beforeS: 3, afterS: 2, date: '2026-10-02', synthetic: true, note: '흡착 패드 위치 티칭 재보정, 진공 도달 확인 센서 응답 시간 단축' },
+  { id: 'K1', equipment: '소켓 검사기 A-1(합성)', unit: '정렬', action: 'Align', beforeS: 11, afterS: 6, date: '2026-08-12', synthetic: true, owner: '설비기술 A(합성)', actionDate: '2026-08-11', vendor: '(합성) 비전 업체 V', workHours: 3.5, note: '카메라 2회 촬영 후 보정 → 이송 중 프리얼라인 + 1회 촬영으로 변경, 보정 반복 상한 3회 → 1회' },
+  { id: 'K2', equipment: '소켓 검사기 A-1(합성)', unit: '이송 로봇', action: 'Put-down', beforeS: 4, afterS: 2.5, date: '2026-08-20', synthetic: true, owner: '설비기술 B(합성)', actionDate: '2026-08-19', workHours: 2.0, note: 'Z축 고속→저속 전환 위치를 제품 상면 2 mm 위로 조정, 진공 해제 고정 대기 0.5 s → 진공 센서 확인 방식' },
+  { id: 'K3', equipment: '소켓 검사기 A-2(합성)', unit: '전기 검사', action: 'CRES 검사', beforeS: 9, afterS: 6, date: '2026-09-03', synthetic: true, owner: '설비기술 A(합성)', actionDate: '2026-09-02', vendor: '(합성) 계측기 업체 M', workHours: 6.0, note: '측정 채널 확장으로 2구역 동시 측정, 접촉 안정화 대기 1.0 s → 0.4 s(접촉저항 안정 시간 측정값 근거)' },
+  { id: 'K4', equipment: '소켓 검사기 A-2(합성)', unit: '비전', action: 'Vision', beforeS: 6, afterS: 4, date: '2026-09-15', synthetic: true, owner: '공정기술 C(합성)', actionDate: '2026-09-15', workHours: 1.5, note: '조명 안정화 고정 대기 삭제, 노출 시간 최적화(밝기 판정 기준 재설정)' },
+  { id: 'K5', equipment: '소켓 검사기 A-1(합성)', unit: '이송 로봇', action: 'Pick-up', beforeS: 3, afterS: 2, date: '2026-10-02', synthetic: true, owner: '설비기술 B(합성)', actionDate: '2026-10-01', workHours: 1.0, note: '흡착 패드 위치 티칭 재보정, 진공 도달 확인 센서 응답 시간 단축' },
 ];

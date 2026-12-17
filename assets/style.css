@@ -98,3 +98,11 @@ svg text { font-family: inherit; }
 .stack span { display: flex; align-items: center; justify-content: center; font-size: 10px; color: #fff; font-weight: 600; }
 .stack span:last-child { color: #334155; }
 .gantt text { font-family: inherit; }
+.tag { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid transparent; white-space: nowrap; }
+.tag.manual { background: #fef3c7; color: #92400e; border-color: #fcd34d; }
+.tag.dwell { background: #f1f5f9; color: #475569; border-color: #cbd5e1; }
+.alloc { display: flex; height: 26px; border-radius: 6px; overflow: hidden; gap: 1px; background: #e2e8f0; }
+.alloc span { display: flex; align-items: center; justify-content: center; font-size: 10px; color: #fff; overflow: hidden; white-space: nowrap; min-width: 0; }
+.alloc.thin { height: 12px; }
+.hand { background-image: repeating-linear-gradient(45deg, rgba(255,255,255,.35) 0 3px, transparent 3px 7px) !important; }
+.audit { background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 8px; padding: 8px 10px; }
