@@ -70,13 +70,15 @@ const state = {
   capaView: 'line', // line | seq
   equips: [
     { id: 'D', name: '소켓 검사기 D(세분화 예시 · 동작 44개 · 동시 동작)', steps: parseSequenceCsv(SAMPLE_SEQ_D).steps, drawing: null },
-    { id: 'A', name: '소켓 검사기 A(간단 예시 · 운영 중)', steps: parseSequenceCsv(SAMPLE_SEQ_A).steps, drawing: null },
-    { id: 'B', name: '설계안 B(간단 예시 · 신규 설비)', steps: parseSequenceCsv(SAMPLE_SEQ_B).steps, drawing: null },
-    { id: 'C', name: '검사기 C(간단 예시 · 공유 로봇)', steps: parseSequenceCsv(SAMPLE_SEQ_C).steps, drawing: null },
+    // aliases: 예전 버전의 예시 이름. 그 이름으로 저장된 개선 기록도 같은 설비로 본다(자기 기록을 권고 근거로 쓰지 않게).
+    { id: 'A', name: '소켓 검사기 A(간단 예시 · 운영 중)', aliases: ['소켓 검사기 A(예시 · 운영 중)'], steps: parseSequenceCsv(SAMPLE_SEQ_A).steps, drawing: null },
+    { id: 'B', name: '설계안 B(간단 예시 · 신규 설비)', aliases: ['설계안 B(예시 · 신규 설비)'], steps: parseSequenceCsv(SAMPLE_SEQ_B).steps, drawing: null },
+    { id: 'C', name: '검사기 C(간단 예시 · 공유 로봇)', aliases: ['검사기 C(예시 · 공유 로봇·선후 관계)'], steps: parseSequenceCsv(SAMPLE_SEQ_C).steps, drawing: null },
   ],
   equipSel: 'D',
   audit: { owner: '', actionDate: '', vendor: '', workHours: '' }, // 개선 기록 저장 시 이력
   kbFilter: { q: '', from: '', to: '' },
+  dtApplied: {}, // { [라인 단계]: { base, gain, result } } — 비가동 개선분 반영 기록
   dt: { csv: SAMPLE_DT, name: '소켓 검사기 D 작업 지침(합성 예시)', autoRemainPct: 20, lossWonPerHour: 1500000, kitInvestM: 80, lineStep: '⑧ 검사', msg: null, open: '' },
   seqEdits: Object.create(null), // { [설비 id]: { [step]: { afterS, note } } }
   kb: loadKb(),
@@ -519,7 +521,7 @@ function renderCapa() {
   bindSim();
   $main.querySelector('#hours').addEventListener('change', (e) => { state.hours = Number(e.target.value); render(); });
   $main.querySelector('#demand').addEventListener('change', (e) => { state.demand = Number(e.target.value); render(); });
-  $main.querySelector('#reset').addEventListener('click', () => { state.steps = DEFAULT_STEPS.map((s) => withSimDefaults({ ...s })); state.hours = DEFAULT_HOURS; state.demand = DEFAULT_DEMAND; render(); });
+  $main.querySelector('#reset').addEventListener('click', () => { state.steps = DEFAULT_STEPS.map((s) => withSimDefaults({ ...s })); state.dtApplied = {}; state.hours = DEFAULT_HOURS; state.demand = DEFAULT_DEMAND; render(); });
   bindCapaSeg();
 }
 
@@ -1163,6 +1165,7 @@ function renderDown() {
     <div class="head">
       <label class="f">라인 CAPA 단계 <select id="dtStep">${state.steps.map((x) => `<option ${x.name === d.lineStep ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
       <button type="button" class="btn ghost" id="dtApply">가동률 +${(a.availabilityGain * 100).toFixed(2)}%p를 라인 CAPA에 반영 →</button>
+      ${(() => { const ap = state.dtApplied[d.lineStep]; const cur = state.steps.find((x) => x.name === d.lineStep); return ap && cur && Math.abs(cur.availability - ap.result) < 1e-9 ? `<span class="muted">이미 반영됨: ${pct(ap.base)} → ${pct(ap.result)} · 다시 누르면 지금 개선분으로 바꿔 끼움(누적 안 함)</span>` : ''; })()}
       <span class="muted">라인 가동률에는 이 지침 외 고장·대기도 들어 있으므로 개선분만 더합니다(최대 99%)</span>
     </div>
   </section>`;
@@ -1195,7 +1198,14 @@ function renderDown() {
   $main.querySelector('#dtStep')?.addEventListener('change', (e) => { state.dt.lineStep = e.target.value; });
   $main.querySelector('#dtApply')?.addEventListener('click', () => {
     const st = state.steps.find((x) => x.name === state.dt.lineStep);
-    if (st && state.dtGain > 0) st.availability = Math.min(0.99, st.availability + state.dtGain);
+    // 같은 단계에 다시 반영하면 이전 반영분을 바꿔 끼운다(누적 금지). 기준은 처음 반영 전 가동률.
+    if (st) {
+      const prev = state.dtApplied[st.name];
+      const base = prev && Math.abs(st.availability - prev.result) < 1e-9 ? prev.base : st.availability;
+      const result = Math.min(0.99, base + Math.max(0, state.dtGain || 0));
+      st.availability = result;
+      state.dtApplied[st.name] = { base, gain: state.dtGain || 0, result };
+    }
     state.capaView = 'line';
     render();
   });
@@ -1208,7 +1218,8 @@ function renderSeq() {
   const an = ef.after;
   const unitStatus = new Map(an.units.map((u) => [u.unit, u]));
   const edits = editsOf(eq);
-  const kb = state.kb.filter((r) => r.equipment !== eq.name);
+  const sameEquip = new Set([eq.name, ...(eq.aliases || [])]);
+  const kb = state.kb.filter((r) => !sameEquip.has(r.equipment));
   // 권고는 설계값과 기록에만 달려 있으므로, 개선값을 바꿀 때마다 다시 계산하지 않는다.
   const recKey = `${eq.id}|${state.kbVersion}|${eq.steps.length}|${state.seqPipeline}`;
   if (!recCache || recCache.key !== recKey) recCache = { key: recKey, rec: recommend(eq.steps, kb, { pipeline: state.seqPipeline }) };

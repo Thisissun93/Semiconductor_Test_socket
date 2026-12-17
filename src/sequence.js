@@ -173,14 +173,27 @@ export function schedule(steps, overrides = {}) {
       if (by < 0 || at > readyAt) { readyAt = at; by = j; } // 가장 늦게 풀리는 선행 조건
     }
     const start = Math.max(readyAt, sl.free);
-    const cause = sl.free > readyAt && sl.last >= 0 ? { kind: 'resource', from: sl.last } : by >= 0 ? { kind: 'after', from: by } : null;
+    const byRel = by >= 0 ? preds[i].find((x) => x.j === by).rel : null;
+    const cause = sl.free > readyAt && sl.last >= 0 ? { kind: 'resource', from: sl.last, rel: 'FS' } : by >= 0 ? { kind: 'after', from: by, rel: byRel } : null;
     out[i] = { step: s.step, unit: s.unit, resource: key, action: s.action, type: s.type || '', mode: s.mode || '자동', start, end: start + t, timeS: t, waitS: start - readyAt, cause, critical: false };
     sl.free = start + t;
     sl.last = i;
   }
+  // 임계 경로: 끝 시각이 가장 늦은 동작에서 거슬러 올라간다.
+  //  - 끝-시작(자원 대기 포함) 연결: 앞 동작의 '끝'이 뒤 동작 시작을 정함 → 앞 동작은 임계. 기여 시간 = min(끝, 뒤 동작 시작) − 시작(겹친 부분은 빼고)
+  //  - 시작-시작 연결: 앞 동작의 '시작'만 영향 → 앞 동작은 임계 아님(기여 0), 그 앞 원인은 계속 따라감
   let last = out.reduce((a, b, i) => (b.end > out[a].end ? i : a), 0);
   const makespan = out[last].end;
-  for (let guard = 0; last >= 0 && guard <= steps.length; guard++) { out[last].critical = true; last = out[last].cause ? out[last].cause.from : -1; }
+  for (const o of out) o.criticalS = 0;
+  let viaStart = false;
+  let nextStart = makespan;
+  for (let guard = 0; last >= 0 && guard <= steps.length; guard++) {
+    const o = out[last];
+    if (!viaStart) { o.critical = true; o.criticalS = Math.max(0, Math.min(o.end, nextStart) - o.start); }
+    nextStart = o.start;
+    viaStart = !!o.cause && o.cause.rel === 'SS';
+    last = o.cause ? o.cause.from : -1;
+  }
   return { items: out, makespan, resourceWaitS: out.reduce((a, x) => a + x.waitS, 0) };
 }
 
@@ -222,7 +235,7 @@ export function analyzeSequence(steps, overrides = {}, { pipeline = true } = {})
     const k = it.mode === '수작업' ? '수작업' : it.type || '미분류';
     const o = (byType[k] ||= { totalS: 0, criticalS: 0, count: 0 });
     o.totalS += it.timeS; o.count++;
-    if (it.critical) o.criticalS += it.timeS;
+    o.criticalS += it.criticalS;
   }
   for (const u of units) {
     u.load = u.loadS / ctS;
@@ -450,7 +463,12 @@ export function designChecks(steps, { pipeline = true } = {}) {
   if (base.ctBy.kind === 'unit') {
     const sp = base.unitSpans.find((x) => x.unit === base.ctBy.name);
     const inUnit = base.schedule.filter((x) => x.unit === sp.unit);
-    const coreS = inUnit.filter((x) => x.type === '측정' || x.type === '연산').reduce((a, x) => a + x.timeS, 0);
+    // 본 작업 시간 = 측정·연산 구간의 합집합 길이(동시에 도는 측정은 한 번만 센다)
+    const iv = inUnit.filter((x) => x.type === '측정' || x.type === '연산').map((x) => [x.start, x.end]).sort((p, q) => p[0] - q[0]);
+    let coreS = 0;
+    let cur = null;
+    for (const [a0, b0] of iv) { if (!cur || a0 > cur[1]) { if (cur) coreS += cur[1] - cur[0]; cur = [a0, b0]; } else cur[1] = Math.max(cur[1], b0); }
+    if (cur) coreS += cur[1] - cur[0];
     const maxLoad = Math.max(...base.units.map((u) => u.loadS));
     const otherSpan = Math.max(0, ...base.unitSpans.filter((x) => x.unit !== sp.unit).map((x) => x.perPartS));
     const doubledCt = Math.max(maxLoad, otherSpan, sp.spanS / (sp.cap * 2));

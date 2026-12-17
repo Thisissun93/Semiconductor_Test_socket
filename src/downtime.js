@@ -73,7 +73,7 @@ export function parseDowntimeCsv(text) {
     if (get('actual_min') !== '') { actualMin = Number(get('actual_min')); if (!(Number.isFinite(actualMin) && actualMin >= 0 && actualMin <= 10000)) e.push('actual_min[min]은 0~10,000이어야 합니다'); }
     let samples = null;
     if (get('samples') !== '') { samples = Number(get('samples')); if (!(Number.isInteger(samples) && samples >= 0 && samples <= 100000)) e.push('samples[회]는 0 이상 정수여야 합니다'); }
-    if (actualMin !== null && samples === 0) e.push('actual_min이 있으면 samples는 1 이상이어야 합니다');
+    if (actualMin !== null && !(samples >= 1)) e.push('actual_min이 있으면 samples[회]도 1 이상으로 넣어야 합니다(실측 근거)');
     const ext = yn(get('externalizable'));
     if (ext === undefined) e.push('externalizable은 Y 또는 N이어야 합니다');
     if (ext === true && internal === false) e.push('이미 외부 작업(internal=N)이면 externalizable은 비우거나 N이어야 합니다');

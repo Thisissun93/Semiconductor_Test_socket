@@ -73,3 +73,11 @@ test('예시 분석: 모델 교체가 비가동 1위, 수행 강화 2건(Picker 
   assert.equal(autoKitPayback({ saveHoursPerMonth: 0, lossWonPerHour: 1, investM: 1 }).months, Infinity);
   assert.throws(() => autoKitPayback({ saveHoursPerMonth: 1, lossWonPerHour: 0, investM: 1 }));
 });
+
+test('리뷰 반영: 실측(actual_min)이 있으면 samples 1 이상 필수(지침 시간으로 조용히 바꾸지 않음)', () => {
+  const r = parseDowntimeCsv(`${H}\nA,정기 PM,t,10,4,,수작업,Y,N,,60,,`);
+  assert.equal(r.tasks.length, 0);
+  assert.ok(r.errors[0].includes('samples'));
+  const ok = parseDowntimeCsv(`${H}\nA,정기 PM,t,10,4,1,수작업,Y,N,,60,,`);
+  close(analyzeDowntime(ok.tasks, { planHours: 600 }).monthlyH, 4);
+});

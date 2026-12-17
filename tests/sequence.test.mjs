@@ -253,3 +253,25 @@ test('개선 기록 이력: 새 기록은 담당자·조치 일자·작업 시�
   assert.equal(filterRecords(all, { to: '2026-08-31' }).length, 2);
   for (const r of SAMPLE_RECORDS) assert.deepEqual(validateRecord(r, { requireAudit: true }), []);
 });
+
+test('리뷰 반영: 시작-시작 연결은 앞 동작 시간을 임계 경로에 넣지 않음, 겹침은 한 번만 셈', async () => {
+  const { schedule } = await import('../src/sequence.js');
+  const sh = schedule(parseSequenceCsv('step,unit,action,time_s,resource,after\nA,u,a,1,R1,\nB,u,b,10,R2,A:S').steps);
+  assert.deepEqual(sh.items.map((x) => [x.step, x.critical, x.criticalS]), [['A', false, 0], ['B', true, 10]]);
+  const ov = schedule(parseSequenceCsv('step,unit,action,time_s,resource,after\nA,u,a,2,R1,\nB,u,b,3,R2,A-0.5').steps);
+  close(ov.items.reduce((s, x) => s + x.criticalS, 0), ov.makespan, 1e-9);
+  const D = analyzeSequence(parseSequenceCsv((await import('../src/sequence.js')).SAMPLE_SEQ_D).steps);
+  const crit = Object.values(D.byType).reduce((s, v) => s + v.criticalS, 0);
+  assert.ok(crit <= D.makespanS + 1e-9, `임계 합 ${crit} ≤ 1개 처리 시간 ${D.makespanS}`);
+  const rec = recommend(parseSequenceCsv('step,unit,action,time_s,resource,after\nA,u,Align,1,R1,\nB,u,b,10,R2,A:S').steps, SAMPLE_RECORDS, { pipeline: false });
+  assert.ok(!rec.items.some((i) => i.step === 'A' && i.level === 'need'), '시작-시작 앞 동작은 1개 모드 개선 대상 아님');
+});
+
+test('리뷰 반영: 같은 유닛에서 동시에 도는 측정은 본 작업 시간에 한 번만 셈', async () => {
+  const { designChecks } = await import('../src/sequence.js');
+  const { steps } = parseSequenceCsv('step,unit,action,time_s,resource,after,type\nA,검사부,측정1,10,T1,,측정\nB,검사부,측정2,10,T2,A:S,측정\nC,검사부,대기,5,T3,A,고정 대기');
+  const dc = designChecks(steps);
+  close(dc.station.spanS, 15);
+  close(dc.station.coreS, 10);
+  assert.ok(dc.station.coreShare <= 1);
+});
