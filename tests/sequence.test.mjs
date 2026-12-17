@@ -167,3 +167,13 @@ test('정밀화: after가 없으면 파일 순서 사슬, 순환·없는 step은
   assert.deepEqual(two.items.map((x) => x.start), [0, 0]);
   assert.ok(parseSequenceCsv('step,unit,action,time_s,qty,resource\nA,u1,x,1,1,R\nB,u2,y,1,2,R').errors[0].includes("자원 'R'"));
 });
+
+test('리뷰 반영: 한 번에 1개만 모드는 권고·질문문도 같은 CT(임계 경로 기준)', () => {
+  const { steps } = parseSequenceCsv(SAMPLE_SEQ_A);
+  const rec = recommend(steps, SAMPLE_RECORDS, { pipeline: false });
+  close(rec.analysis.ctS, 32);
+  assert.ok(rec.items.filter((i) => i.level === 'need').length >= 3, '임계 경로 위 동작은 모두 개선 대상');
+  assert.ok(rec.expected.ctS < 32);
+  const txt = buildPrompt('A', steps, rec);
+  assert.ok(txt.includes('한 번에 1개만') && txt.includes('설비 CT 32 s/개'));
+});

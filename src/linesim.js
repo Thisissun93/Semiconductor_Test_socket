@@ -154,7 +154,9 @@ export function simulateOnce(steps, { hours, warmupHours = 0, seed = 1, traceEve
   }
   function tryStartStep(i) { for (const m of byStep[i]) { if (m.mode === 'idle') tryStart(m); } }
 
-  // 들고 있는 부품을 다음 단계로 넘긴다. 다 넘기면 true
+  // 들고 있는 부품을 다음 단계 버퍼로 넘긴다(다음 단계 설비는 여기서 시작하지 않음). 하나라도 넘겼으면 true.
+  // 호출한 쪽이 이 설비의 상태(막힘/빈 상태)를 먼저 정한 뒤 다음 단계를 시작해야,
+  // 다음 단계가 버퍼에서 부품을 꺼내며 보내는 '자리 났음' 알림을 놓치지 않는다.
   function pushOut(m) {
     const i = m.i;
     let moved = false;
@@ -172,15 +174,25 @@ export function simulateOnce(steps, { hours, warmupHours = 0, seed = 1, traceEve
       qAfter(i + 1);
       moved = true;
     }
-    if (moved) tryStartStep(i + 1);
-    return m.parts.length === 0;
+    return moved;
+  }
+  // pushOut 뒤 상태 정리: 다 넘겼으면 빈 상태, 남았으면 막힘. 그다음 다음 단계·자기 자신 시작.
+  function settle(m, moved) {
+    if (m.parts.length) { if (m.mode !== 'blocked') { setMode(m, 'blocked'); m.blockedSince = t; } } else setMode(m, 'idle');
+    if (moved && m.i < n - 1) tryStartStep(m.i + 1);
+    if (m.mode === 'idle') tryStart(m);
   }
   function unblockUpstream(i) {
     const ups = byStep[i - 1].filter((x) => x.mode === 'blocked').sort((a, b) => a.blockedSince - b.blockedSince);
+    let any = false;
     for (const u of ups) {
       if (queue[i].length >= steps[i].buffer) break;
-      if (pushOut(u)) { setMode(u, 'idle'); tryStart(u); }
+      if (u.mode !== 'blocked') continue; // 앞선 연쇄 처리에서 이미 풀렸을 수 있음
+      const moved = pushOut(u);
+      any = any || moved;
+      if (!u.parts.length) { setMode(u, 'idle'); tryStart(u); }
     }
+    if (any) tryStartStep(i);
   }
   function onFinish(m) {
     const s = steps[m.i];
@@ -191,7 +203,7 @@ export function simulateOnce(steps, { hours, warmupHours = 0, seed = 1, traceEve
       if (s.reworkRate > 0 && !(p.rw & bit) && m.R.rand() < s.reworkRate) { p.rw |= bit; qTouch(m.i); reworkQ[m.i].push(p); qAfter(m.i); rework = true; } else keep.push(p);
     }
     m.parts = keep;
-    if (pushOut(m)) { setMode(m, 'idle'); tryStart(m); } else { setMode(m, 'blocked'); m.blockedSince = t; }
+    settle(m, pushOut(m));
     if (rework) tryStartStep(m.i);
   }
 
@@ -216,7 +228,9 @@ export function simulateOnce(steps, { hours, warmupHours = 0, seed = 1, traceEve
     } else if (ev.type === 'repair') {
       heap.push({ t: t + m.F.exp(m.mtbf), type: 'fail', m });
       if (m.prev === 'busy') { setMode(m, 'busy'); m.endAt = t + m.remain; heap.push({ t: m.endAt, type: 'finish', m, ver: ++m.ver }); } else if (m.prev === 'blocked') {
-        if (pushOut(m)) { setMode(m, 'idle'); tryStart(m); } else { setMode(m, 'blocked'); m.blockedSince = t; }
+        setMode(m, 'blocked');
+        m.blockedSince = t;
+        settle(m, pushOut(m));
       } else { setMode(m, 'idle'); tryStart(m); }
     }
   }

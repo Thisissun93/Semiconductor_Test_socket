@@ -97,3 +97,21 @@ test('투자 비교: 버퍼 증설은 정적 효과 0이지만 시뮬레이션�
   const sim = simulateLine(DEFAULT_STEPS, { hours: 300, warmupHours: 48, reps: 2 });
   assert.ok(defaultOptions(DEFAULT_STEPS, sim).length >= 4);
 });
+
+test('리뷰 반영: 배치가 뒤 버퍼보다 클 때 막힘이 풀리지 않던 교착 — 처리량은 뒤 단계 속도로', () => {
+  const steps = [
+    { name: 'A', ctMin: 1, machines: 1, availability: 1, reworkRate: 0, cv: 0, mttrMin: 30, batch: 2 },
+    { name: 'B', ctMin: 2, machines: 1, availability: 1, reworkRate: 0, cv: 0, mttrMin: 30, batch: 1, buffer: 1 },
+  ];
+  const r = simulateOnce(steps.map(withSimDefaults), { hours: 1, warmupHours: 0, seed: 1 });
+  assert.ok(r.throughput >= 28, `1시간 완성 ${r.throughput}개 (B가 2 min/개 → 약 29~30개)`);
+  const big = simulateLine(DEFAULT_STEPS.map((s) => (s.name === '⑥ 후경화 오븐' ? withSimDefaults({ ...s, cv: 0, availability: 1 }) : s)), { hours: 300, warmupHours: 48, reps: 2 });
+  assert.ok(big.throughput.mean > 0);
+});
+
+test('리뷰 반영: 정적 CAPA가 0이면 차이 비율은 null(화면은 계산 불가 표시)', () => {
+  const steps = DEFAULT_STEPS.map((s, i) => (i === 2 ? { ...s, machines: 0 } : s));
+  const r = simulateLine(steps, { hours: 50, warmupHours: 0, reps: 2 });
+  assert.equal(r.gapPct, null);
+  assert.equal(r.throughput.mean, 0);
+});

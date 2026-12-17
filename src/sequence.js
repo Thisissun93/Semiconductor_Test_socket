@@ -279,8 +279,12 @@ export function parseKnowledge(text) {
 // ---------- 설계 단계 권고 ----------
 // 동작마다 과거 기록을 찾는다: 점수 = 0.75 × 동작 이름 유사도 + 0.25 × 유닛 이름 유사도 (동작 유사도 0.5 미만은 제외)
 // 등급: 개선 필요 = 병목·병목 후보 유닛의 동작 + 과거 기록 있음 / 병목 후보(기록 없음) = 병목 유닛의 가장 긴 동작 / 참고 = 기록만 있음
-export function recommend(steps, records, { minAction = 0.5, top = 3 } = {}) {
-  const an = analyzeSequence(steps);
+// pipeline = false('한 번에 1개만')면 CT = 1개 처리 시간이므로, 병목 자원 대신 임계 경로 위 동작을 개선 대상으로 본다.
+export function recommend(steps, records, { minAction = 0.5, top = 3, pipeline = true } = {}) {
+  const an = analyzeSequence(steps, {}, { pipeline });
+  const critical = an.schedule.filter((x) => x.critical);
+  const onCritical = new Set(critical.map((x) => x.step));
+  const longestCritical = critical.reduce((a, b) => (b.timeS > a.timeS ? b : a), critical[0]).step;
   const unitOf = new Map(an.units.map((u) => [u.unit, u]));
   const items = [];
   const prepared = records.map((r) => ({ r, action: prepareName(r.action), unit: prepareName(r.unit) }));
@@ -299,10 +303,10 @@ export function recommend(steps, records, { minAction = 0.5, top = 3 } = {}) {
     }
     matches.sort((a, b) => b.score - a.score || a.r.afterS / a.r.beforeS - b.r.afterS / b.r.beforeS);
     matches.length = Math.min(matches.length, top);
-    const hot = u.status !== 'ok';
+    const hot = pipeline ? u.status !== 'ok' : onCritical.has(s.step);
     let level = null;
     if (hot && matches.length) level = 'need';
-    else if (s.step === an.bottleneckStep) level = 'watch';
+    else if (s.step === (pipeline ? an.bottleneckStep : longestCritical)) level = 'watch';
     else if (matches.length) level = 'info';
     if (!level) continue;
     const best = matches[0];
@@ -314,7 +318,7 @@ export function recommend(steps, records, { minAction = 0.5, top = 3 } = {}) {
   // '개선 필요' 동작을 모두 과거 개선 비율만큼 줄였을 때의 예상 CT
   const ov = Object.create(null);
   for (const it of items) if (it.level === 'need' && it.estS) ov[it.step] = it.estS;
-  const expected = Object.keys(ov).length ? analyzeSequence(steps, ov) : null;
+  const expected = Object.keys(ov).length ? analyzeSequence(steps, ov, { pipeline }) : null;
   return { analysis: an, items, expected };
 }
 
@@ -325,10 +329,12 @@ export function buildPrompt(equipName, steps, rec) {
   const an = rec.analysis;
   const lines = [
     `설비 "${equipName}"의 설계 단계 동작 Sequence를 검토해 주세요.`,
-    `가정: 유닛들이 동시에 도는 인덱스 방식, 설비 CT[s/개] = 유닛 부하의 최댓값.`,
-    `현재 설비 CT ${fmt(an.ctS)} s/개, 시간당 처리량 ${fmt(an.uph)} 개/h, 병목 유닛 '${an.bottleneck}'.`,
+    an.pipeline === false
+      ? '가정: 한 번에 1개만 들어가는 설비, 설비 CT[s/개] = 1개 처리 시간(선후 관계·자원 점유를 지킨 일정의 끝 시각).'
+      : '가정: 자원들이 동시에 도는 인덱스 방식, 설비 CT[s/개] = 자원 부하의 최댓값.',
+    `현재 설비 CT ${fmt(an.ctS)} s/개, 1개 처리 시간 ${fmt(an.makespanS)} s, 시간당 처리량 ${fmt(an.uph)} 개/h, 병목 자원 '${an.bottleneck}'.`,
     '',
-    '[유닛별 부하]',
+    '[자원별 부하]',
     ...an.units.map((u) => `- ${u.unit} (수량 ${u.qty}개): ${u.steps.map((s) => `${s.action} ${fmt(s.timeS)} s`).join(' + ')} → 부하 ${fmt(u.loadS)} s/개 (${Math.round(u.load * 100)}%)`),
     '',
     '[과거 개선 기록 중 비슷한 동작]',

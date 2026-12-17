@@ -582,7 +582,7 @@ function simSection(staticRes) {
     out = `
     <section class="kpis" aria-label="시뮬레이션 지표">
       ${kpi('정적 CAPA [개/월]', int(sr.staticCapacity), `병목 ${esc(sr.staticBottleneck)} · 수요 ${int(state.demand)}`)}
-      ${kpi('시뮬레이션 처리량 [개/월]', `${int(sr.throughput.mean)} ± ${int(sr.throughput.half)}`, `정적 대비 ${sr.gapPct.toFixed(1)}% · 95% 신뢰구간 · ${state.sim.reps}회`, sr.throughput.mean < state.demand)}
+      ${kpi('시뮬레이션 처리량 [개/월]', `${int(sr.throughput.mean)} ± ${int(sr.throughput.half)}`, `정적 대비 ${sr.gapPct === null ? '계산 불가(정적 CAPA 0)' : `${sr.gapPct.toFixed(1)}%`} · 95% 신뢰구간 · ${state.sim.reps}회`, sr.throughput.mean < state.demand)}
       ${kpi('수요 대비 [개/월]', short > 0 ? `−${int(short)}` : `+${int(-short)}`, short > 0 ? '부족' : '여유', short > 0)}
       ${kpi('평균 WIP [개]', f1(sr.avgWip), `리드타임 평균 ${f1(sr.avgLeadH)} h · P90 ${f1(sr.p90LeadH)} h`)}
     </section>
@@ -1066,8 +1066,8 @@ function renderSeq() {
   const edits = editsOf(eq);
   const kb = state.kb.filter((r) => r.equipment !== eq.name);
   // 권고는 설계값과 기록에만 달려 있으므로, 개선값을 바꿀 때마다 다시 계산하지 않는다.
-  const recKey = `${eq.id}|${state.kbVersion}|${eq.steps.length}`;
-  if (!recCache || recCache.key !== recKey) recCache = { key: recKey, rec: recommend(eq.steps, kb) };
+  const recKey = `${eq.id}|${state.kbVersion}|${eq.steps.length}|${state.seqPipeline}`;
+  if (!recCache || recCache.key !== recKey) recCache = { key: recKey, rec: recommend(eq.steps, kb, { pipeline: state.seqPipeline }) };
   const rec = recCache.rec;
   const changed = Object.keys(ov).length > 0;
   const hasImg = !!eq.drawing;
@@ -1108,7 +1108,7 @@ function renderSeq() {
       <span class="muted">주황 점선 = 병목 예상 · 갈색 점선 = 병목 후보(부하 ≥ 85%) · 개선값이 있으면 "설계값 → 개선값"</span></div>
     ${view === 'auto' ? `<div class="scroll">${blockSvg(an)}</div>` : `
       <div class="head"><label class="f">위치 지정할 동작 <select id="placeSel"><option value="">선택 안 함</option>${eq.steps.map((st) => `<option value="${esc(st.step)}" ${state.placeStep === st.step ? 'selected' : ''}>${esc(st.step)} · ${esc(st.unit)} / ${esc(st.action)}${st.x === null ? ' (미지정)' : ''}</option>`).join('')}</select></label><span class="muted">동작을 고른 뒤 도면을 누르면 그 자리에 표시합니다</span></div>
-      <div class="drw" id="drw"><img id="drwShow" alt="${esc(eq.name)} 도면">${an.units.flatMap((u) => u.steps).filter((st) => st.x !== null).map((st) => { const u = unitStatus.get(st.unit); return `<span class="pin ${u.status}" style="left:${st.x}%;top:${st.y}%">${esc(st.action)} ${sec(st.timeS)} s${u.status === 'bottleneck' ? ' · 병목' : u.status === 'near' ? ' · 후보' : ''}</span>`; }).join('')}</div>`}
+      <div class="drw" id="drw"><img id="drwShow" alt="${esc(eq.name)} 도면">${an.units.flatMap((u) => u.steps).filter((st) => st.x !== null).map((st) => { const u = unitStatus.get(resOf(st)); return `<span class="pin ${u.status}" style="left:${st.x}%;top:${st.y}%">${esc(st.action)} ${sec(st.timeS)} s${u.status === 'bottleneck' ? ' · 병목' : u.status === 'near' ? ' · 후보' : ''}</span>`; }).join('')}</div>`}
   </section>
   <section class="card" aria-label="동작별 시간과 개선 입력">
     <div class="head"><h2>동작별 시간 · 개선 입력</h2><span class="muted">개선 후 시간[s]을 넣으면 바로 다시 계산 · 조치 내용까지 적은 행만 기록으로 저장</span>
@@ -1124,7 +1124,7 @@ function renderSeq() {
       <span class="muted">${sec(an.ctS)} s/개 ÷ 60 [s/min] = ${(an.ctS / 60).toFixed(3)} min/개·대 (설비 1대 기준)</span></div>
   </section>
   <section class="card" aria-label="설계 단계 권고">
-    <div class="head"><h2>설계 단계 권고 · 과거 개선 기록 ${int(kb.length)}건 검색</h2>
+    <div class="head"><h2>설계 단계 권고 · 과거 개선 기록 ${int(kb.length)}건 검색 · ${state.seqPipeline ? '병목 자원 기준' : '임계 경로 기준'}</h2>
       <span class="muted">설계값 기준 · 같은 설비의 기록은 제외 · 동작 이름 유사도(동의어 포함)로 찾은 규칙 기반 권고이며 LLM 판단이 아님</span>
       <div class="controls"><button type="button" class="btn ghost" id="copyPrompt">LLM용 질문 복사</button></div></div>
     ${rec.items.length ? rec.items.map((it) => `<div class="cause"><span class="rank ${it.level === 'info' ? '' : 'hot'}">${it.level === 'need' ? '!' : it.level === 'watch' ? '?' : 'i'}</span><div style="flex:1">
