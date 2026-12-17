@@ -133,3 +133,37 @@ test('리뷰 반영: 300개 동작 × 기록 2,000건 권고가 2초 안에 끝�
   assert.ok(Date.now() - t < 2000, `${Date.now() - t} ms`);
   assert.ok(rec.items.length > 0);
 });
+
+test('정밀화: 공유 자원(resource)으로 묶으면 이송 로봇이 병목, 유닛 묶음과 다름', async () => {
+  const { SAMPLE_SEQ_C, schedule } = await import('../src/sequence.js');
+  const { steps, errors } = parseSequenceCsv(SAMPLE_SEQ_C);
+  assert.deepEqual(errors, []);
+  const an = analyzeSequence(steps);
+  assert.equal(an.bottleneck, '이송 로봇');
+  close(an.ctS, 2 + 3 + 2 + 4);
+  close(an.makespanS, 34);
+  // 렌즈 에어 블로(C9)는 비전(C4) 뒤에 병렬로 진행되어 임계 경로가 아님
+  const c9 = an.schedule.find((x) => x.step === 'C9');
+  assert.equal(c9.start, 18);
+  assert.equal(c9.critical, false);
+  assert.ok(an.schedule.filter((x) => x.critical).map((x) => x.step).join() === 'C1,C2,C3,C4,C5,C6,C7,C8');
+  // 한 번에 1개만 들어가는 설비면 CT = 1개 처리 시간
+  close(analyzeSequence(steps, {}, { pipeline: false }).ctS, 34);
+  // 같은 자원을 두 동작이 동시에 원하면 자원 대기가 생김
+  const sh = schedule(parseSequenceCsv('step,unit,action,time_s,resource,after\nA,u1,x,5,R,\nB,u2,y,3,R,\nC,u3,z,1,Q,A;B').steps);
+  assert.deepEqual(sh.items.map((x) => [x.step, x.start, x.end]), [['A', 0, 5], ['B', 5, 8], ['C', 8, 9]]);
+  close(sh.resourceWaitS, 5);
+  assert.equal(sh.items[1].cause.kind, 'resource');
+});
+
+test('정밀화: after가 없으면 파일 순서 사슬, 순환·없는 step은 오류, 자원 qty는 자리 수', async () => {
+  const { schedule } = await import('../src/sequence.js');
+  const A = parseSequenceCsv(SAMPLE_SEQ_A).steps;
+  close(schedule(A).makespan, 2 + 4 + 11 + 5 + 7 + 3);
+  assert.ok(parseSequenceCsv('step,unit,action,time_s,after\nA,u,x,1,B\nB,u,y,1,A').errors[0].includes('순환'));
+  assert.ok(parseSequenceCsv('step,unit,action,time_s,after\nA,u,x,1,Z').errors[0].includes("'Z'"));
+  assert.ok(parseSequenceCsv('step,unit,action,time_s,after\nA,u,x,1,A').errors[0].includes('자기 자신'));
+  const two = schedule(parseSequenceCsv('step,unit,action,time_s,qty,resource,after\nA,u,x,4,2,R,\nB,u,y,4,2,R,').steps);
+  assert.deepEqual(two.items.map((x) => x.start), [0, 0]);
+  assert.ok(parseSequenceCsv('step,unit,action,time_s,qty,resource\nA,u1,x,1,1,R\nB,u2,y,1,2,R').errors[0].includes("자원 'R'"));
+});

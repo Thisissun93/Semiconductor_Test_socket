@@ -94,3 +94,7 @@ svg text { font-family: inherit; }
 .pin { position: absolute; transform: translate(-50%, -50%); font-size: 11px; font-weight: 600; padding: 3px 7px; border-radius: 999px; background: #1e5a7a; color: #fff; white-space: nowrap; box-shadow: 0 1px 3px rgba(0,0,0,.3); }
 .pin.near { background: var(--amber); }
 .pin.bottleneck { background: var(--warn); outline: 2px dashed var(--warn); outline-offset: 3px; }
+.stack { display: flex; height: 18px; border-radius: 4px; overflow: hidden; background: #f1f5f9; }
+.stack span { display: flex; align-items: center; justify-content: center; font-size: 10px; color: #fff; font-weight: 600; }
+.stack span:last-child { color: #334155; }
+.gantt text { font-family: inherit; }

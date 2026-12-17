@@ -6,7 +6,9 @@ import { SPEC, MODEL, LOT_DEFS, TRACE, MIX_BATCHES, MATERIAL_LOTS, RECIPES, NOW,
 import { segmentsFromEvents, mixState, recipeTargets, inputCheck, traceSocketLot, batchForSocket, forwardTrace, commonality, inventory, hoursBetween } from './genealogy.js';
 import { potLifeAt, settlingMmPerH, remixIntervalH, usableLifeH, evaluateBatch, fifoOrder, batchLoss, recommendedBatchKg, STATUS_INFO, DEFAULT_RULES, DEFAULT_SETTLE, DEFAULT_PLAN } from './potlife.js';
 import { evaluate } from './trace.js';
-import { parseSequenceCsv, analyzeSequence, improvementEffect, validateRecord, parseKnowledge, recordId, MAX_RECORDS, recommend, buildPrompt, SAMPLE_SEQ_A, SAMPLE_SEQ_B, SAMPLE_RECORDS } from './sequence.js';
+import { withSimDefaults, validateSim } from './linesim.js';
+import { OPTION_TYPES, MACHINE_COST, defaultOptions, validateOption } from './invest.js';
+import { parseSequenceCsv, analyzeSequence, improvementEffect, resOf, validateRecord, parseKnowledge, recordId, MAX_RECORDS, SAMPLE_SEQ_C, recommend, buildPrompt, SAMPLE_SEQ_A, SAMPLE_SEQ_B, SAMPLE_RECORDS } from './sequence.js';
 import { SHAPE_INFO, MODULE_PRESETS, DEFAULT_WARP, LIMITS, validateWarpInput, pinGrid, compareSockets, allowableWarpUm, minStrokeFor, gapMap, moduleIndex } from './warpage.js';
 
 const KB_KEY = 'sts.kb.v1'; // state 초기화(loadKb)보다 먼저 선언해야 한다
@@ -43,7 +45,15 @@ const state = {
   socket: lots[0].worst,
   view: 'top',
   upload: null, // { name, grid, errors }
-  steps: DEFAULT_STEPS.map((s) => ({ ...s })),
+  steps: DEFAULT_STEPS.map((s) => withSimDefaults({ ...s })),
+  sim: { warmupHours: 72, reps: 5, marginWon: 20000 },
+  simRes: null, // { key, res }
+  sweepRes: null, // { key, rows }
+  invOpts: null, // 개선안 목록
+  invRes: null, // { key, res }
+  simBusy: '', // 'line' | 'sweep' | 'invest'
+  simErr: '',
+  seqPipeline: true,
   hours: DEFAULT_HOURS,
   demand: DEFAULT_DEMAND,
   rules: { ...DEFAULT_RULES },
@@ -60,6 +70,7 @@ const state = {
   equips: [
     { id: 'A', name: '소켓 검사기 A(예시 · 운영 중)', steps: parseSequenceCsv(SAMPLE_SEQ_A).steps, drawing: null },
     { id: 'B', name: '설계안 B(예시 · 신규 설비)', steps: parseSequenceCsv(SAMPLE_SEQ_B).steps, drawing: null },
+    { id: 'C', name: '검사기 C(예시 · 공유 로봇·선후 관계)', steps: parseSequenceCsv(SAMPLE_SEQ_C).steps, drawing: null },
   ],
   equipSel: 'A',
   seqEdits: Object.create(null), // { [설비 id]: { [step]: { afterS, note } } }
@@ -469,7 +480,8 @@ function renderCapa() {
         ${card(`B. 설비 ${bnStep.machines}대 → ${bnStep.machines + 1}대`, '병목 단계에 설비 1대 추가', sB.next, sB.delta, sB.deltaPct)}
       </div>
       <p class="muted" style="margin:0">설비를 늘려 병목이 다른 단계로 넘어가면, 그 단계의 부하율이 다음 투자 판단 기준이 됩니다.</p>
-    </section>`;
+    </section>
+    ${simSection(res)}`;
   }
   $main.innerHTML = `
   ${header('CAPA 시뮬레이터 · what-if', capaSeg())}
@@ -498,10 +510,185 @@ function renderCapa() {
     s[k] = k === 'availability' || k === 'reworkRate' ? v / 100 : v;
     render();
   }));
+  bindSim();
   $main.querySelector('#hours').addEventListener('change', (e) => { state.hours = Number(e.target.value); render(); });
   $main.querySelector('#demand').addEventListener('change', (e) => { state.demand = Number(e.target.value); render(); });
-  $main.querySelector('#reset').addEventListener('click', () => { state.steps = DEFAULT_STEPS.map((s) => ({ ...s })); state.hours = DEFAULT_HOURS; state.demand = DEFAULT_DEMAND; render(); });
+  $main.querySelector('#reset').addEventListener('click', () => { state.steps = DEFAULT_STEPS.map((s) => withSimDefaults({ ...s })); state.hours = DEFAULT_HOURS; state.demand = DEFAULT_DEMAND; render(); });
   bindCapaSeg();
+}
+
+// ---------- C-①+. 라인 동적 시뮬레이션 · 투자 비교 ----------
+let worker = null;
+let jobId = 0;
+const pending = new Map();
+function runJob(kind, args) {
+  if (!worker && typeof Worker !== 'undefined') {
+    try {
+      worker = new Worker(new URL('./simworker.js', import.meta.url), { type: 'module' });
+      worker.onmessage = (e) => { const p = pending.get(e.data.id); if (!p) return; pending.delete(e.data.id); if (e.data.ok) p.resolve(e.data.result); else p.reject(new Error(e.data.error)); };
+      worker.onerror = (e) => { for (const p of pending.values()) p.reject(new Error(e.message || 'Worker 오류')); pending.clear(); worker = null; };
+    } catch { worker = null; }
+  }
+  if (!worker) {
+    // Worker를 못 쓰는 환경: 같은 계산을 화면 스레드에서 실행
+    return Promise.all([import('./linesim.js'), import('./invest.js')]).then(([L, I]) => ({ line: L.simulateLine, sweep: L.bufferSweep, invest: I.evaluateOptions })[kind](...args));
+  }
+  return new Promise((resolve, reject) => { const id = ++jobId; pending.set(id, { resolve, reject }); worker.postMessage({ id, kind, args }); });
+}
+const simKey = () => JSON.stringify([state.steps, state.hours, state.sim.warmupHours, state.sim.reps]);
+const SIM_COLS = [['cv', 'CT 변동계수 CV [-]', 0.05], ['mttrMin', 'MTTR [min]', 5], ['buffer', '앞 버퍼 [개]', 1], ['batch', '배치 크기 [개]', 1]];
+const STACK = [['busy', '가공', '#1d4ed8'], ['down', '고장', '#c2410c'], ['blocked', '막힘(뒤가 꽉 참)', '#a78bfa'], ['starved', '굶음(앞에서 안 옴)', '#cbd5e1']];
+
+function lineChart(rows, demand) {
+  const W = 640, H = 240, L = 64, R = 64, T = 28, B = 40;
+  const xs = rows.map((_, i) => L + (i * (W - L - R)) / Math.max(1, rows.length - 1));
+  const thMax = Math.max(demand, ...rows.map((r) => r.throughput.mean + r.throughput.half)) * 1.05;
+  const thMin = Math.min(...rows.map((r) => r.throughput.mean - r.throughput.half)) * 0.95;
+  const ltMax = Math.max(...rows.map((r) => r.avgLeadH)) * 1.15;
+  const y1 = (v) => T + (1 - (v - thMin) / (thMax - thMin)) * (H - T - B);
+  const y2 = (v) => T + (1 - v / ltMax) * (H - T - B);
+  const path = (f) => rows.map((r, i) => `${i ? 'L' : 'M'}${xs[i].toFixed(1)},${f(r).toFixed(1)}`).join('');
+  const dy = y1(demand);
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:${W}px;height:auto" role="img" aria-label="버퍼 크기별 처리량과 리드타임">
+    <line x1="${L}" x2="${W - R}" y1="${H - B}" y2="${H - B}" stroke="#94a3b8"/>
+    ${demand >= thMin && demand <= thMax ? `<line x1="${L}" x2="${W - R}" y1="${dy}" y2="${dy}" stroke="#16a34a" stroke-dasharray="5 4"/><text x="${W - R - 4}" y="${dy - 5}" text-anchor="end" font-size="11" fill="#16a34a">수요 ${int(demand)} 개/월</text>` : ''}
+    ${rows.map((r, i) => `<line x1="${xs[i]}" x2="${xs[i]}" y1="${y1(r.throughput.mean - r.throughput.half)}" y2="${y1(r.throughput.mean + r.throughput.half)}" stroke="#1d4ed8" stroke-width="2"/>`).join('')}
+    <path d="${path((r) => y1(r.throughput.mean))}" fill="none" stroke="#1d4ed8" stroke-width="2.5"/>
+    <path d="${path((r) => y2(r.avgLeadH))}" fill="none" stroke="#c2410c" stroke-width="2" stroke-dasharray="6 3"/>
+    ${rows.map((r, i) => `<circle cx="${xs[i]}" cy="${y1(r.throughput.mean)}" r="4" fill="#1d4ed8"/><circle cx="${xs[i]}" cy="${y2(r.avgLeadH)}" r="3" fill="#c2410c"/><text x="${xs[i]}" y="${H - B + 16}" text-anchor="middle" font-size="11" fill="#475569">${r.buffer}</text>`).join('')}
+    <text x="${(L + W - R) / 2}" y="${H - 6}" text-anchor="middle" font-size="11" fill="#475569">모든 단계 앞 버퍼 [개] (배치 단계는 배치 크기 이상)</text>
+    <text x="${L - 8}" y="${y1(thMax) + 4}" text-anchor="end" font-size="11" fill="#1d4ed8">${int(thMax)}</text><text x="${L - 8}" y="${y1(thMin)}" text-anchor="end" font-size="11" fill="#1d4ed8">${int(thMin)}</text>
+    <text x="4" y="12" font-size="11" fill="#1d4ed8">처리량 [개/월]</text>
+    <text x="${W - 4}" y="12" text-anchor="end" font-size="11" fill="#c2410c">리드타임 [h]</text><text x="${W - R + 8}" y="${y2(ltMax) + 4}" font-size="11" fill="#c2410c">${f1(ltMax)}</text><text x="${W - R + 8}" y="${y2(ltMax / 2) + 4}" font-size="11" fill="#c2410c">${f1(ltMax / 2)}</text>
+  </svg>`;
+}
+
+function simSection(staticRes) {
+  const steps = state.steps;
+  const simErrs = validateSim(steps, { hours: state.hours, warmupHours: state.sim.warmupHours, reps: state.sim.reps });
+  const key = simKey();
+  const sr = state.simRes && state.simRes.key === key ? state.simRes.res : null;
+  const stale = state.simRes && !sr;
+  const busy = state.simBusy;
+  const names = steps.map((s) => s.name);
+  const inputs = `<div class="scroll"><table><thead><tr><th>단계</th>${SIM_COLS.map(([, l]) => `<th>${l}</th>`).join('')}<th>MTBF [min] · 가동률에서 계산</th></tr></thead><tbody>
+    ${steps.map((s, i) => `<tr><td><strong>${esc(s.name)}</strong></td>${SIM_COLS.map(([k, l, st]) => (k === 'buffer' && i === 0 ? '<td class="muted">자재 무한 공급</td>' : `<td><input type="number" class="cap-in" data-si="${i}" data-sk="${k}" step="${st}" value="${s[k]}" aria-label="${esc(s.name)} ${l}"></td>`)).join('')}<td>${s.availability >= 1 ? '고장 없음' : int((s.mttrMin * s.availability) / (1 - s.availability))}</td></tr>`).join('')}
+    </tbody></table></div>`;
+  let out = '';
+  if (sr) {
+    const short = state.demand - sr.throughput.mean;
+    const blockedMost = [...sr.steps].sort((a, b) => b.blocked - a.blocked)[0];
+    const bi = names.indexOf(blockedMost.name);
+    out = `
+    <section class="kpis" aria-label="시뮬레이션 지표">
+      ${kpi('정적 CAPA [개/월]', int(sr.staticCapacity), `병목 ${esc(sr.staticBottleneck)} · 수요 ${int(state.demand)}`)}
+      ${kpi('시뮬레이션 처리량 [개/월]', `${int(sr.throughput.mean)} ± ${int(sr.throughput.half)}`, `정적 대비 ${sr.gapPct.toFixed(1)}% · 95% 신뢰구간 · ${state.sim.reps}회`, sr.throughput.mean < state.demand)}
+      ${kpi('수요 대비 [개/월]', short > 0 ? `−${int(short)}` : `+${int(-short)}`, short > 0 ? '부족' : '여유', short > 0)}
+      ${kpi('평균 WIP [개]', f1(sr.avgWip), `리드타임 평균 ${f1(sr.avgLeadH)} h · P90 ${f1(sr.p90LeadH)} h`)}
+    </section>
+    <section class="card" aria-label="단계별 시간 구성">
+      <div class="head"><h2>단계별 시간 구성 · 설비 시간 대비 [%]</h2><span class="muted">동적 병목 = 굶지도 막히지도 않은 시간(가공 + 고장)이 가장 큰 단계 · 첫 단계는 자재 무한 공급이라 굶지 않음</span></div>
+      <div class="legend">${STACK.map(([, l, c]) => `<span><span class="swatch" style="background:${c};box-shadow:none"></span> ${l}</span>`).join('')}</div>
+      <div class="scroll"><table><thead><tr><th>단계</th><th style="min-width:320px">가공 · 고장 · 막힘 · 굶음 [%]</th><th>평균 대기 [개]</th><th>최대 대기 [개] / 버퍼 [개]</th><th>판정</th></tr></thead><tbody>
+      ${sr.steps.map((st, i) => `<tr class="${st.name === sr.bottleneck ? 'warn' : ''}"><td><strong>${esc(st.name)}</strong></td>
+        <td><div class="stack">${STACK.map(([k, l, c]) => `<span style="width:${(st[k] * 100).toFixed(2)}%;background:${c}" title="${l} ${pct(st[k])}">${st[k] >= 0.09 ? Math.round(st[k] * 100) : ''}</span>`).join('')}</div></td>
+        <td>${f1(st.avgQueue)}</td><td>${i === 0 ? '–' : `${int(st.maxQueue)} / ${int(steps[i].buffer)}`}</td>
+        <td>${[st.name === sr.bottleneck ? '<span class="bad">동적 병목</span>' : '', st.name === sr.staticBottleneck ? '<span class="muted">정적 병목</span>' : ''].filter(Boolean).join(' · ') || ''}</td></tr>`).join('')}
+      </tbody></table></div>
+      <div style="font-size:13px;line-height:1.7">
+        정적 계산은 ${sr.staticCapacity >= state.demand ? `<strong>수요 충족</strong>(${int(sr.staticCapacity)} ≥ ${int(state.demand)} 개/월)` : `수요 부족(${int(sr.staticCapacity)} 개/월)`}이지만, 산포·고장·버퍼를 넣은 시뮬레이션은 <strong>${int(sr.throughput.mean)} ± ${int(sr.throughput.half)} 개/월</strong>${short > 0 ? `로 <strong class="bad">${int(short)} 개/월 부족</strong>` : '로 수요를 맞춥니다'}.
+        ${blockedMost.blocked > 0.05 && bi < names.length - 1 ? `가장 많이 막히는 단계는 <strong>${esc(blockedMost.name)}</strong>(막힘 ${pct(blockedMost.blocked)})로, 뒤 단계 <strong>${esc(names[bi + 1])}</strong> 앞 버퍼(${int(steps[bi + 1].buffer)}개)가 ${steps[bi].batch > 1 ? `배치 ${int(steps[bi].batch)}개를 한 번에 받기에 작을 수 있습니다` : '작을 수 있습니다'}.` : ''}
+        <span class="muted">Little 법칙 확인: 처리율 ${f1(sr.perHour)} 개/h × 리드타임 ${f1(sr.avgLeadH)} h = ${f1(sr.perHour * sr.avgLeadH)} 개 ≈ 평균 WIP ${f1(sr.avgWip)} 개</span>
+      </div>
+    </section>
+    <section class="card" aria-label="버퍼 크기 영향">
+      <div class="head"><h2>버퍼 크기 영향 · 처리량 vs 리드타임</h2><span class="muted">버퍼를 키우면 막힘이 줄어 처리량은 늘지만, 재공(WIP)과 리드타임도 늘어남</span>
+        <div class="controls"><button type="button" class="btn ghost" id="runSweep" ${busy ? 'disabled' : ''}>${busy === 'sweep' ? '계산 중…' : '버퍼 1~50개 비교 실행'}</button></div></div>
+      ${state.sweepRes && state.sweepRes.key === key ? `${lineChart(state.sweepRes.rows, state.demand)}
+        <div class="scroll"><table><thead><tr><th>앞 버퍼 [개]</th><th>처리량 [개/월]</th><th>평균 WIP [개]</th><th>평균 리드타임 [h]</th><th>동적 병목</th></tr></thead><tbody>${state.sweepRes.rows.map((r) => `<tr><td>${r.buffer}</td><td>${int(r.throughput.mean)} ± ${int(r.throughput.half)}</td><td>${f1(r.avgWip)}</td><td>${f1(r.avgLeadH)}</td><td>${esc(r.bottleneck)}</td></tr>`).join('')}</tbody></table></div>`
+        : '<p class="muted" style="margin:0">실행하면 버퍼 1·2·5·10·20·50개에서 각각 반복 3회 시뮬레이션합니다(약 3~5초).</p>'}
+    </section>
+    ${investSection(sr, names)}`;
+  }
+  return `
+  <section class="card" aria-label="동적 시뮬레이션 입력">
+    <div class="head"><h2>동적 시뮬레이션 · 정적 CAPA가 놓치는 것</h2><span class="muted">위 입력(설비 대수·사이클타임·가동률·재작업률)에 아래 4가지를 더해 이산사건 시뮬레이션 · 합성 가정값</span></div>
+    <p class="muted" style="margin:0;line-height:1.6">사이클타임은 감마 분포(평균 = 사이클타임 × 배치 크기, 변동계수 CV) · 고장은 MTBF·MTTR 지수 분포(MTBF = MTTR × 가동률 ÷ (1 − 가동률)) · 다음 단계 버퍼가 차면 부품을 든 채 막힘 · 배치 크기만큼 모여야 가공 · 재작업은 같은 단계에서 한 번 더 · 측정 시간 = 월 가동 시간 ${int(state.hours)} h</p>
+    ${inputs}
+    <div class="head">
+      <label class="f">예열 [h] <input type="number" class="cap-in" id="simWarm" min="0" step="12" value="${state.sim.warmupHours}"></label>
+      <label class="f">반복 [회] <input type="number" class="cap-in" id="simReps" min="2" max="30" step="1" value="${state.sim.reps}"></label>
+      <button type="button" class="btn" id="runSim" ${simErrs.length || busy ? 'disabled' : ''}>${busy === 'line' ? '계산 중…' : '시뮬레이션 실행'}</button>
+      ${stale ? '<span class="bad">입력이 바뀌었습니다. 다시 실행하세요.</span>' : ''}
+      ${state.simErr ? `<span class="bad">${esc(state.simErr)}</span>` : ''}
+    </div>
+    ${simErrs.length ? `<ul class="errors" role="alert">${simErrs.map((e) => `<li>${esc(e)}</li>`).join('')}</ul>` : ''}
+  </section>
+  ${out}`;
+}
+
+function investSection(sr, names) {
+  if (!state.invOpts) state.invOpts = defaultOptions(state.steps, sr);
+  const opts = state.invOpts;
+  const errs = opts.flatMap((o) => validateOption(o, names));
+  if (!(state.sim.marginWon > 0)) errs.push('개당 공헌이익[원/개]은 0보다 커야 합니다.');
+  const key = JSON.stringify([simKey(), state.demand, state.sim.marginWon, opts]);
+  const ir = state.invRes && state.invRes.key === key ? state.invRes.res : null;
+  const busy = state.simBusy;
+  const payback = (m) => (Number.isFinite(m) ? (m < 1 ? `${f1(m * 30)} 일` : `${f1(m)} 개월`) : '회수 불가');
+  return `
+  <section class="card" aria-label="개선안 투자 비교">
+    <div class="head"><h2>개선안 투자 비교 · 정적 vs 시뮬레이션</h2><span class="muted">같은 난수열(공통 난수)로 기준안과 비교 · 판매 가능 증가 = 수요 한도 안의 증가 · 투자비·공헌이익은 가정값</span>
+      <div class="controls"><button type="button" class="btn ghost" id="invAdd">개선안 추가</button><button type="button" class="btn ghost" id="invReset">추천안으로 다시 채우기</button></div></div>
+    <div class="scroll"><table><thead><tr><th>종류</th><th>단계</th><th>값</th><th>투자비 [백만원]</th><th></th></tr></thead><tbody>
+    ${opts.map((o, k) => `<tr><td><select data-ok="${k}" data-of="type">${Object.entries(OPTION_TYPES).map(([t, v]) => `<option value="${t}" ${o.type === t ? 'selected' : ''}>${v.label}</option>`).join('')}</select></td>
+      <td><select data-ok="${k}" data-of="step">${names.map((n) => `<option ${o.step === n ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></td>
+      <td><input type="number" class="cap-in" data-ok="${k}" data-of="amount" step="${o.type === 'machine' || o.type === 'buffer' ? 1 : 5}" value="${o.amount}"> <span class="muted">${OPTION_TYPES[o.type].unit}</span></td>
+      <td><input type="number" class="cap-in" data-ok="${k}" data-of="costM" step="5" value="${o.costM}"></td>
+      <td><button type="button" class="btn ghost" data-odel="${k}" aria-label="개선안 삭제">삭제</button></td></tr>`).join('')}
+    </tbody></table></div>
+    <div class="head">
+      <label class="f">개당 공헌이익 [원/개] <input type="number" class="cap-in" id="margin" min="1" step="1000" value="${state.sim.marginWon}"></label>
+      <button type="button" class="btn" id="runInv" ${errs.length || busy || !opts.length ? 'disabled' : ''}>${busy === 'invest' ? '계산 중…' : '투자안 평가 실행'}</button>
+      <span class="muted">개선안 ${opts.length}개 × 반복 ${state.sim.reps}회 시뮬레이션</span>
+    </div>
+    ${errs.length ? `<ul class="errors" role="alert">${errs.map((e) => `<li>${esc(e)}</li>`).join('')}</ul>` : ''}
+    ${ir ? `<div class="scroll"><table><thead><tr><th>순위</th><th>개선안</th><th>투자비 [백만원]</th><th>정적 증가 [개/월]</th><th>시뮬레이션 증가 [개/월]</th><th>판매 가능 증가 [개/월]</th><th>월 이익 증가 [백만원/월]</th><th>회수 기간</th><th>개선 후 병목</th><th>해석</th></tr></thead><tbody>
+      ${ir.rows.map((r, k) => `<tr class="${r.note.startsWith('정적 계산이') ? 'warn' : ''}"><td>${k + 1}</td><td><strong>${esc(r.label)}</strong></td><td>${int(r.option.costM)}</td><td>${r.staticDelta >= 0 ? '+' : ''}${int(r.staticDelta)}</td>
+        <td>${r.simDelta.mean >= 0 ? '+' : ''}${int(r.simDelta.mean)} ± ${int(r.simDelta.half)}</td><td>${int(r.sellGain)}</td><td>${f1(r.gainWon / 1e6)}</td><td>${payback(r.paybackMonths)}</td><td>${esc(r.newBottleneck)}</td><td class="${r.note.startsWith('정적 계산에는') ? 'ok' : r.note ? 'bad' : ''}">${esc(r.note)}</td></tr>`).join('')}
+    </tbody></table></div>
+    <p class="muted" style="margin:0">기준 처리량 ${int(ir.base.throughput.mean)} 개/월 · 정적 CAPA ${int(ir.baseStatic)} 개/월 · 회수 기간[월] = 투자비 ÷ 월 이익 증가 · '정적 계산이 효과를 과대평가' = 시뮬레이션 증가가 정적 증가의 절반 미만이거나 유의하지 않음</p>` : ''}
+  </section>`;
+}
+
+function bindSim() {
+  const go = (kind, args, done) => {
+    state.simBusy = kind;
+    state.simErr = '';
+    render();
+    runJob(kind, args).then((r) => { state.simBusy = ''; done(r); render(); }).catch((err) => { state.simBusy = ''; state.simErr = err.message; render(); });
+  };
+  const simArgs = () => [state.steps, { hours: state.hours, warmupHours: state.sim.warmupHours, reps: state.sim.reps }];
+  $main.querySelectorAll('input[data-sk]').forEach((el) => el.addEventListener('change', () => { state.steps[Number(el.dataset.si)][el.dataset.sk] = Number(el.value); render(); }));
+  $main.querySelector('#simWarm')?.addEventListener('change', (e) => { state.sim.warmupHours = Number(e.target.value); render(); });
+  $main.querySelector('#simReps')?.addEventListener('change', (e) => { state.sim.reps = Number(e.target.value); render(); });
+  $main.querySelector('#runSim')?.addEventListener('click', () => { const key = simKey(); go('line', simArgs(), (res) => { state.simRes = { key, res }; state.invOpts = null; }); });
+  $main.querySelector('#runSweep')?.addEventListener('click', () => { const key = simKey(); go('sweep', [state.steps, [1, 2, 5, 10, 20, 50], { hours: state.hours, warmupHours: state.sim.warmupHours, reps: 3 }], (rows) => { state.sweepRes = { key, rows }; }); });
+  $main.querySelector('#margin')?.addEventListener('change', (e) => { state.sim.marginWon = Number(e.target.value); render(); });
+  $main.querySelectorAll('[data-ok]').forEach((el) => el.addEventListener('change', () => {
+    const o = state.invOpts[Number(el.dataset.ok)];
+    const f = el.dataset.of;
+    o[f] = f === 'type' || f === 'step' ? el.value : Number(el.value);
+    if (f === 'type') { o.amount = { machine: 1, buffer: 20, ct: 10, mttr: 50, rework: 40 }[o.type]; if (o.type === 'machine') o.costM = MACHINE_COST[o.step] ?? 100; }
+    render();
+  }));
+  $main.querySelectorAll('[data-odel]').forEach((el) => el.addEventListener('click', () => { state.invOpts.splice(Number(el.dataset.odel), 1); render(); }));
+  $main.querySelector('#invAdd')?.addEventListener('click', () => { const st = state.simRes?.res.bottleneck || state.steps[0].name; state.invOpts.push({ type: 'machine', step: st, amount: 1, costM: MACHINE_COST[st] ?? 100 }); render(); });
+  $main.querySelector('#invReset')?.addEventListener('click', () => { state.invOpts = null; render(); });
+  $main.querySelector('#runInv')?.addEventListener('click', () => {
+    const key = JSON.stringify([simKey(), state.demand, state.sim.marginWon, state.invOpts]);
+    go('invest', [state.steps, state.invOpts, { hours: state.hours, demand: state.demand, marginWon: state.sim.marginWon, reps: state.sim.reps, warmupHours: state.sim.warmupHours }], (res) => { state.invRes = { key, res }; });
+  });
 }
 
 function capaSeg() {
@@ -848,10 +1035,32 @@ function blockSvg(an) {
   return `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="유닛별 동작 블록 그림" style="width:100%;max-width:${width}px;height:auto">${parts}</svg>`;
 }
 
+function ganttSvg(an) {
+  const rows = an.units.map((u) => u.unit);
+  const W = 900, L = 130, R = 20, T = 26, RH = 34;
+  const H = T + rows.length * RH + 30;
+  const span = Math.max(an.makespanS, 1);
+  const x = (v) => L + (v / span) * (W - L - R);
+  const tick = span <= 20 ? 2 : span <= 60 ? 5 : span <= 200 ? 20 : 50;
+  const ticks = [];
+  for (let v = 0; v <= span + 1e-9; v += tick) ticks.push(v);
+  const yOf = (res) => T + rows.indexOf(res) * RH;
+  const status = new Map(an.units.map((u) => [u.unit, u.status]));
+  return `<svg class="gantt" viewBox="0 0 ${W} ${H}" style="width:100%;min-width:640px;height:auto" role="img" aria-label="간트 차트">
+    ${ticks.map((v) => `<line x1="${x(v)}" x2="${x(v)}" y1="${T - 6}" y2="${H - 26}" stroke="#e2e8f0"/><text x="${x(v)}" y="${H - 12}" text-anchor="middle" font-size="11" fill="#64748b">${v}</text>`).join('')}
+    <text x="${W - R}" y="${H - 12}" text-anchor="end" font-size="11" fill="#64748b">[s]</text>
+    ${rows.map((r) => { const st = status.get(r); return `<text x="${L - 8}" y="${yOf(r) + RH / 2 + 4}" text-anchor="end" font-size="12" fill="${st === 'bottleneck' ? '#c2410c' : '#334155'}" font-weight="${st === 'ok' ? 400 : 700}">${esc(r)}</text>`; }).join('')}
+    ${an.schedule.map((it) => { const y = yOf(it.resource) + 5; const w = Math.max(2, x(it.end) - x(it.start)); return `${it.waitS > 0 ? `<line x1="${x(it.start - it.waitS)}" x2="${x(it.start)}" y1="${y + 12}" y2="${y + 12}" stroke="#94a3b8" stroke-width="2" stroke-dasharray="3 3"/>` : ''}
+      <rect x="${x(it.start)}" y="${y}" width="${w}" height="${RH - 10}" rx="3" fill="#1e5a7a" stroke="${it.critical ? '#ea580c' : '#0f3a52'}" stroke-width="${it.critical ? 2.5 : 1}"><title>${esc(it.step)} ${esc(it.action)} ${sec(it.start)}~${sec(it.end)} s</title></rect>
+      ${w > 46 ? `<text x="${x(it.start) + w / 2}" y="${y + (RH - 10) / 2 + 4}" text-anchor="middle" font-size="11" fill="#fff">${esc(it.action.length > Math.floor(w / 7) ? `${it.action.slice(0, Math.max(2, Math.floor(w / 7) - 1))}…` : it.action)}</text>` : ''}`; }).join('')}
+    <text x="${L}" y="${T - 10}" font-size="11" fill="#64748b">1개 처리 시간 ${sec(an.makespanS)} s · 설비 CT ${sec(an.ctS)} s/개</text>
+  </svg>`;
+}
+
 function renderSeq() {
   const eq = curEquip();
   const ov = overridesOf(eq);
-  const ef = improvementEffect(eq.steps, ov);
+  const ef = improvementEffect(eq.steps, ov, { pipeline: state.seqPipeline });
   const an = ef.after;
   const unitStatus = new Map(an.units.map((u) => [u.unit, u]));
   const edits = editsOf(eq);
@@ -870,7 +1079,7 @@ function renderSeq() {
   $main.innerHTML = `
   ${header('CAPA 시뮬레이터 · 설비 동작 분석', capaSeg())}
   <section class="card" aria-label="설비 등록">
-    <div class="head"><h2>설비 선택 · 등록</h2><span class="muted">Sequence CSV 머리글: step,unit,action,time_s (필수) · qty,x_pct,y_pct (선택) · 파일은 브라우저 안에서만 처리</span></div>
+    <div class="head"><h2>설비 선택 · 등록</h2><span class="muted">Sequence CSV 머리글: step,unit,action,time_s (필수) · qty,x_pct,y_pct,resource,after (선택 · resource = 실제 동작 자원, after = 선행 step ; 구분) · 파일은 브라우저 안에서만 처리</span></div>
     <div class="head">
       <label class="f">설비 <select id="eqSel">${state.equips.map((e) => `<option value="${esc(e.id)}" ${e.id === eq.id ? 'selected' : ''}>${esc(e.name)} · 동작 ${e.steps.length}개</option>`).join('')}</select></label>
       <label class="f">새 설비 이름 <input type="text" id="eqName" maxlength="60" placeholder="예: 신규 검사기 C 설계안"></label>
@@ -881,10 +1090,17 @@ function renderSeq() {
     ${msg ? `<ul class="${msg.ok ? 'okbox' : 'errors'}" role="status">${msg.lines.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>` : ''}
   </section>
   <section class="kpis" aria-label="설비 지표">
-    ${kpi('설비 CT [s/개]', `${changed ? `${sec(ef.before.ctS)} → ` : ''}${sec(an.ctS)}`, '유닛 부하의 최댓값', changed && ef.ctDeltaS < 0 ? false : an.units.some((u) => u.status === 'near'))}
+    ${kpi('설비 CT [s/개]', `${changed ? `${sec(ef.before.ctS)} → ` : ''}${sec(an.ctS)}`, state.seqPipeline ? '자원 부하의 최댓값' : '한 번에 1개 → 1개 처리 시간', changed && ef.ctDeltaS < 0 ? false : an.units.some((u) => u.status === 'near'))}
     ${kpi('시간당 처리량 [개/h]', `${changed ? `${int(ef.before.uph)} → ` : ''}${int(an.uph)}`, changed ? `${ef.uphDeltaPct >= 0 ? '+' : ''}${ef.uphDeltaPct.toFixed(1)}%` : '3600 ÷ CT')}
-    ${kpi('병목 유닛', esc(an.bottleneck), ef.bottleneckMoved ? `개선 후 ${esc(ef.before.bottleneck)} → ${esc(an.bottleneck)}로 이동` : `병목 후보(부하 ≥ 85%) ${an.units.filter((u) => u.status === 'near').length}개`, true)}
-    ${kpi('밸런스 효율 [%]', pct(an.balance), 'Σ 유닛 부하 ÷ (유닛 수 × CT)')}
+    ${kpi('병목 자원', esc(an.bottleneck), ef.bottleneckMoved ? `개선 후 ${esc(ef.before.bottleneck)} → ${esc(an.bottleneck)}로 이동` : `병목 후보(부하 ≥ 85%) ${an.units.filter((u) => u.status === 'near').length}개`, true)}
+    ${kpi('1개 처리 시간 [s]', `${changed ? `${sec(ef.before.makespanS)} → ` : ''}${sec(an.makespanS)}`, `선후 관계·자원 점유 반영 · 자원 대기 합 ${sec(an.resourceWaitS)} s`)}
+    ${kpi('밸런스 효율 [%]', pct(an.balance), 'Σ 자원 부하 ÷ (자원 수 × CT)')}
+  </section>
+  <section class="card" aria-label="간트 차트">
+    <div class="head"><h2>1개 처리 일정 · 간트 차트</h2>
+      <div class="seg" role="group" aria-label="설비 방식"><button type="button" data-pipe="1" aria-pressed="${state.seqPipeline}">여러 개 동시 진행(인덱스)</button><button type="button" data-pipe="0" aria-pressed="${!state.seqPipeline}">한 번에 1개만</button></div>
+      <span class="muted">주황 테두리 = 임계 경로(1개 처리 시간을 정하는 동작 사슬) · 회색 선 = 자원이 비기를 기다린 시간 · CT ${state.seqPipeline ? '= 자원 부하 최댓값' : '= 1개 처리 시간'}</span></div>
+    <div class="scroll">${ganttSvg(an)}</div>
   </section>
   <section class="card" aria-label="동작 그림">
     <div class="head"><h2>동작 그림 · 병목 위치</h2>
@@ -897,11 +1113,11 @@ function renderSeq() {
   <section class="card" aria-label="동작별 시간과 개선 입력">
     <div class="head"><h2>동작별 시간 · 개선 입력</h2><span class="muted">개선 후 시간[s]을 넣으면 바로 다시 계산 · 조치 내용까지 적은 행만 기록으로 저장</span>
       <div class="controls"><button type="button" class="btn" id="saveRec">개선 기록 저장</button><button type="button" class="btn ghost" id="clearEd">입력 지우기</button></div></div>
-    <div class="scroll"><table><thead><tr><th>유닛</th><th>step</th><th>동작</th><th>설계값 [s]</th><th>개선 후 [s]</th><th style="min-width:260px">조치 내용</th><th>유닛 부하 [s/개]</th><th>유닛 부하율 [%]</th><th>상태</th></tr></thead><tbody>
-    ${eq.steps.map((st) => { const u = unitStatus.get(st.unit); const e = edits[st.step] || {}; return `<tr class="${u.status === 'ok' ? '' : 'warn'}"><td>${esc(st.unit)}${u.qty > 1 ? ` × ${u.qty}` : ''}</td><td class="mono">${esc(st.step)}</td><td><strong>${esc(st.action)}</strong></td><td>${sec(st.timeS)}</td>
+    <div class="scroll"><table><thead><tr><th>유닛</th><th>자원</th><th>step</th><th>선행 동작</th><th>동작</th><th>설계값 [s]</th><th>개선 후 [s]</th><th style="min-width:260px">조치 내용</th><th>시작 ~ 끝 [s]</th><th>자원 부하 [s/개]</th><th>자원 부하율 [%]</th><th>상태</th></tr></thead><tbody>
+    ${eq.steps.map((st, si) => { const u = unitStatus.get(resOf(st)); const e = edits[st.step] || {}; const sc = an.schedule[si]; return `<tr class="${u.status === 'ok' ? '' : 'warn'}"><td>${esc(st.unit)}</td><td>${esc(resOf(st))}${u.qty > 1 ? ` × ${u.qty}` : ''}</td><td class="mono">${esc(st.step)}</td><td class="mono">${st.after ? esc(st.after.join(', ')) || '–' : si ? esc(eq.steps[si - 1].step) : '–'}</td><td><strong>${esc(st.action)}</strong></td><td>${sec(st.timeS)}</td>
       <td><input type="number" class="cap-in" min="0.1" step="0.1" data-after="${esc(st.step)}" value="${Number.isFinite(e.afterS) ? e.afterS : ''}" aria-label="${esc(st.action)} 개선 후 시간 [s]"></td>
       <td><input type="text" style="width:100%" maxlength="500" data-note="${esc(st.step)}" value="${esc(e.note || '')}" placeholder="예: 대기 시간 센서 확인 방식으로 변경" aria-label="${esc(st.action)} 조치 내용"></td>
-      <td>${sec(u.loadS)}</td><td>${pct(u.load, 0)}</td><td class="${u.status === 'ok' ? '' : 'bad'}">${STATUS[u.status]}</td></tr>`; }).join('')}
+      <td class="${sc.critical ? 'bad' : ''}">${sec(sc.start)} ~ ${sec(sc.end)}${sc.waitS > 0 ? ` <span class="muted">(대기 ${sec(sc.waitS)})</span>` : ''}</td><td>${sec(u.loadS)}</td><td>${pct(u.load, 0)}</td><td class="${u.status === 'ok' ? '' : 'bad'}">${STATUS[u.status]}</td></tr>`; }).join('')}
     </tbody></table></div>
     <div class="head"><label class="f">라인 CAPA 단계 <select id="lineStep">${lineSteps.map((n) => `<option ${n === '⑧ 검사' ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></label>
       <button type="button" class="btn ghost" id="toLine">이 설비 CT를 라인 사이클타임으로 반영 →</button>
@@ -932,6 +1148,7 @@ function renderSeq() {
   if (img) img.src = eq.drawing;
   $main.querySelector('#eqSel').addEventListener('change', (e) => { state.equipSel = e.target.value; state.placeStep = ''; render(); });
   $main.querySelectorAll('[data-dv]').forEach((b) => b.addEventListener('click', () => { state.drawView = b.dataset.dv; render(); }));
+  $main.querySelectorAll('[data-pipe]').forEach((b) => b.addEventListener('click', () => { state.seqPipeline = b.dataset.pipe === '1'; render(); }));
   $main.querySelector('#placeSel')?.addEventListener('change', (e) => { state.placeStep = e.target.value; });
   $main.querySelector('#drw')?.addEventListener('click', (ev) => {
     if (!state.placeStep) return;
@@ -990,7 +1207,7 @@ function renderSeq() {
     box.hidden = false;
     try { await navigator.clipboard.writeText(txt); $main.querySelector('#copyPrompt').textContent = '복사했습니다 ✓'; } catch { box.select(); }
   });
-  $main.querySelector('#tplCsv').addEventListener('click', () => download('sequence_template.csv', `${SAMPLE_SEQ_A}\n`, 'text/csv'));
+  $main.querySelector('#tplCsv').addEventListener('click', () => download('sequence_template.csv', `${SAMPLE_SEQ_C}\n`, 'text/csv'));
   $main.querySelector('#kbOut').addEventListener('click', () => download(`improvement_records_${today()}.json`, JSON.stringify({ records: state.kb }, null, 2), 'application/json'));
   $main.querySelector('#kbReset').addEventListener('click', () => { state.kb = SAMPLE_RECORDS.map((r) => ({ ...r })); state.kbVersion++; saveKb(); state.seqMsg = { ok: true, lines: ['개선 기록을 예시 5건으로 되돌렸습니다.'] }; render(); });
   $main.querySelector('#kbIn').addEventListener('change', (e) => readText(e.target.files[0], (text) => {
