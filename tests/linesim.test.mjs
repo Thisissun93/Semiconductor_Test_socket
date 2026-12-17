@@ -152,3 +152,20 @@ test('CT 단축 개선안은 이상 CT도 함께 맞춤(이상 CT ≤ CT 유지)
   assert.ok(Math.abs(c.idealCtMin - 4.86) < 1e-12);
   assert.equal(validateSim(applyOption(DEFAULT_STEPS, { type: 'ct', step: '⑦ 탈형·후가공', amount: 10, costM: 1 }), { hours: 600, warmupHours: 0, reps: 2 }).length, 0);
 });
+
+test('MTTR 안은 계획 정지를 뺀 고장 몫에만 적용(계획 정지 있는 단계도 검증 통과)', () => {
+  const steps = DEFAULT_STEPS.map((s) => (s.name === '⑧ 검사' ? { ...s, plannedH: 34.1, plannedPerMonth: 21 } : s));
+  const out = applyOption(steps, { type: 'mttr', step: '⑧ 검사', amount: 50, costM: 1 }, 600);
+  const s = out.find((x) => x.name === '⑧ 검사');
+  const keep = 1 - 34.1 / 600, au = 0.9 / keep, mtbf = (60 * au) / (1 - au);
+  assert.ok(Math.abs(s.availability - (mtbf / (mtbf + 30)) * keep) < 1e-12);
+  assert.ok(s.availability < 0.9 + (1 - 0.9) && s.availability > 0.9);
+  assert.equal(validateSim(out, { hours: 600, warmupHours: 0, reps: 2 }).length, 0);
+});
+
+test('시각 0에 걸친 계획 정지도 남은 시간만큼 반영(예열 0)', () => {
+  const steps = [{ name: 'A', machines: 1, ctMin: 1, idealCtMin: 1, availability: 0.2, reworkRate: 0, cv: 0, mttrMin: 60, buffer: 10, batch: 1, plannedH: 80, plannedPerMonth: 1 }];
+  const r = simulateLine(steps, { hours: 100, warmupHours: 0, reps: 2, seed: 1 });
+  assert.ok(Math.abs(r.steps[0].planned - 0.8) < 1e-9, String(r.steps[0].planned));
+  assert.ok(r.throughput.mean <= 20 * 60 + 1, String(r.throughput.mean));
+});

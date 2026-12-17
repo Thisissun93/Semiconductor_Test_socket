@@ -146,10 +146,14 @@ export function simulateOnce(steps, { hours, warmupHours = 0, seed = 1, traceEve
       if (Number.isFinite(mtbf)) heap.push({ t: m.F.exp(mtbf), type: 'fail', m });
       if (nPm) {
         // 설비 j는 간격의 (j + 0.5) ÷ 대수 지점에서 멈춘다(같은 단계 설비가 동시에 서지 않게). 측정 구간 시작(warm) 기준, 예열 구간에도 같은 주기로 둔다.
+        // 시각 0에 이미 진행 중인 정지는 남은 시간만큼 0에서 시작한다(예열이 짧아도 계획 정지 비율 유지).
         const first = warm + (pmGap * (j + 0.5)) / s.machines;
         let t0 = first;
-        while (t0 - pmGap >= 0) t0 -= pmGap;
-        for (let tk = t0; tk < end; tk += pmGap) heap.push({ t: tk, type: 'pmStart', m, dur: pmDur });
+        while (t0 - pmGap > -pmDur) t0 -= pmGap;
+        for (let tk = t0; tk < end; tk += pmGap) {
+          if (tk + pmDur <= 0) continue;
+          heap.push(tk < 0 ? { t: 0, type: 'pmStart', m, dur: pmDur + tk } : { t: tk, type: 'pmStart', m, dur: pmDur });
+        }
       }
     }
   });

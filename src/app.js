@@ -15,12 +15,15 @@ import { SHAPE_INFO, MODULE_PRESETS, DEFAULT_WARP, LIMITS, validateWarpInput, pi
 const KB_KEY = 'sts.kb.v1'; // state 초기화(loadKb)보다 먼저 선언해야 한다
 
 // 라인 기본값: ⑧ 검사의 계획 정지는 비가동 분석 예시(소켓 검사기 D 작업 지침)에서 계산해 연결한다(설비 1대당 h/월).
+// 월 수행 횟수를 시뮬레이션 횟수[회/월, 정수]로: 분기 1회(1/3 회/월)처럼 1 미만이어도 정지 시간이 있으면 최소 1회(월 평균 시간은 그대로).
+const pmCount = (events, h) => (h > 0 ? Math.max(1, Math.round(events)) : 0);
+
 function defaultLineSteps() {
   const steps = DEFAULT_STEPS.map((s) => withSimDefaults({ ...s }));
   try {
     const a = analyzeDowntime(parseDowntimeCsv(SAMPLE_DT).tasks, { planHours: DEFAULT_HOURS });
     const st = steps.find((x) => x.name === '⑧ 검사');
-    if (st) { st.plannedH = Math.round(a.monthlyH * 10) / 10; st.plannedPerMonth = a.eventsPerMonth; }
+    if (st) { st.plannedH = Math.round(a.monthlyH * 10) / 10; st.plannedPerMonth = pmCount(a.eventsPerMonth, st.plannedH); }
   } catch { /* 예시가 깨져도 라인은 계획 정지 없이 동작 */ }
   return steps;
 }
@@ -1313,7 +1316,7 @@ function renderDown() {
     </div>
   </section>`;
       state.dtGain = a.availabilityGain;
-      state.dtAfter = { h: a.afterH, events: Math.round(a.eventsPerMonth) };
+      state.dtAfter = { h: a.afterH, events: a.eventsPerMonth };
     }
   }
   $main.innerHTML = `
@@ -1350,7 +1353,7 @@ function renderDown() {
       const result = Math.min(0.99, base + Math.max(0, state.dtGain || 0));
       st.availability = result;
       state.dtApplied[st.name] = { base, gain: state.dtGain || 0, result };
-      if (state.dtAfter) { st.plannedH = Math.round(state.dtAfter.h * 10) / 10; st.plannedPerMonth = state.dtAfter.events; }
+      if (state.dtAfter) { st.plannedH = Math.round(state.dtAfter.h * 10) / 10; st.plannedPerMonth = pmCount(state.dtAfter.events, st.plannedH); }
     }
     state.capaView = 'line';
     render();

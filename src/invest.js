@@ -6,7 +6,7 @@
 //
 // 기준과 개선안은 같은 난수열(같은 seed)로 돌려 비교한다(공통 난수). 회차별 차이로 95% 신뢰구간을 낸다.
 import { lineCapacity } from './capa.js';
-import { simulateLine, withSimDefaults, meanCi } from './linesim.js';
+import { simulateLine, withSimDefaults, meanCi, unplannedAvailability } from './linesim.js';
 
 export const OPTION_TYPES = {
   machine: { label: '설비 추가', unit: '대', hint: '설비 대수[대] + 값' },
@@ -33,7 +33,8 @@ export function validateOption(o, stepNames) {
 }
 
 // 개선안을 단계 배열에 적용(원본은 바꾸지 않음)
-export function applyOption(rawSteps, o) {
+// hours[h/월]: 계획 정지 비율 계산용(기본 600). MTTR 안은 고장 몫 가동률에만 적용하고 계획 정지 비율은 그대로 다시 곱한다.
+export function applyOption(rawSteps, o, hours = 600) {
   return rawSteps.map((raw) => {
     const s = withSimDefaults(raw);
     if (s.name !== o.step) return s;
@@ -48,10 +49,12 @@ export function applyOption(rawSteps, o) {
       case 'rework': return { ...s, reworkRate: s.reworkRate * (1 - o.amount / 100) };
       case 'buffer': return { ...s, buffer: s.buffer + o.amount };
       case 'mttr': {
-        if (s.availability >= 1) return s;
-        const mtbf = (s.mttrMin * s.availability) / (1 - s.availability);
+        const au = unplannedAvailability(s, hours);
+        if (au >= 1) return s;
+        const mtbf = (s.mttrMin * au) / (1 - au);
         const mttr = s.mttrMin * (1 - o.amount / 100);
-        return { ...s, mttrMin: mttr, availability: mtbf / (mtbf + mttr) };
+        const keep = hours > 0 ? 1 - (s.plannedH || 0) / hours : 1; // 계획 정지 뺀 비율
+        return { ...s, mttrMin: mttr, availability: (mtbf / (mtbf + mttr)) * keep };
       }
       default: throw new Error(`알 수 없는 개선 종류: ${o.type}`);
     }
@@ -94,7 +97,7 @@ export function evaluateOptions(rawSteps, options, { hours, demand, marginWon, r
   const base = simulateLine(rawSteps, simOpts);
   const baseStatic = lineCapacity(rawSteps.map(withSimDefaults), hours, demand).capacity;
   const rows = options.map((o) => {
-    const steps = applyOption(rawSteps, o);
+    const steps = applyOption(rawSteps, o, hours);
     const sim = simulateLine(steps, simOpts);
     const stat = lineCapacity(steps, hours, demand).capacity;
     const diff = meanCi(sim.runs.map((v, k) => v - base.runs[k]));
