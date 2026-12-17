@@ -81,3 +81,14 @@ test('리뷰 반영: 실측(actual_min)이 있으면 samples 1 이상 필수(지
   const ok = parseDowntimeCsv(`${H}\nA,정기 PM,t,10,4,1,수작업,Y,N,,60,,`);
   close(analyzeDowntime(ok.tasks, { planHours: 600 }).monthlyH, 4);
 });
+
+test('수행 강화 작업은 개선 후 정지 시간에 지침 − 실측만큼 다시 더함', () => {
+  const csv = `${H}\nPM,정기 PM,패드 세척,10,3,12,수작업,Y,N,,1,4,\nPM,정기 PM,기록,20,10,12,수작업,Y,Y,,1,0,`;
+  const a = analyzeDowntime(parseDowntimeCsv(csv).tasks, { planHours: 600 });
+  close(a.enforceAddH, 7 / 60);
+  close(a.afterH, (13 - 10 + 7) / 60);
+  close(a.eventsPerMonth, 1);
+  const ex = analyzeDowntime(parseDowntimeCsv(SAMPLE_DT).tasks, { planHours: 600 });
+  close(ex.enforceAddH, ((10 - 3) + (15 - 5)) / 60);
+  close(ex.eventsPerMonth, 21);
+});

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseSequenceCsv, analyzeSequence, improvementEffect, nameSimilarity, canonicalTags, validateRecord, parseKnowledge, recommend, buildPrompt, SAMPLE_SEQ_A, SAMPLE_SEQ_B, SAMPLE_RECORDS } from '../src/sequence.js';
+import { parseSequenceCsv, analyzeSequence, improvementEffect, nameSimilarity, canonicalTags, validateRecord, parseKnowledge, recommend, buildPrompt, recordId, SAMPLE_SEQ_A, SAMPLE_SEQ_B, SAMPLE_RECORDS } from '../src/sequence.js';
 
 const close = (a, b, tol = 1e-9) => assert.ok(Math.abs(a - b) <= tol, `${a} ≠ ${b}`);
 
@@ -274,4 +274,32 @@ test('리뷰 반영: 같은 유닛에서 동시에 도는 측정은 본 작업 �
   close(dc.station.spanS, 15);
   close(dc.station.coreS, 10);
   assert.ok(dc.station.coreShare <= 1);
+});
+
+test('점검 반영: 참고 권고는 같은 기록을 한 동작에만, 분류가 다르면 매칭 안 함, 유닛 밸런스·후보 수', async () => {
+  const { SAMPLE_SEQ_D } = await import('../src/sequence.js');
+  const steps = parseSequenceCsv(SAMPLE_SEQ_D).steps;
+  const rec = recommend(steps, SAMPLE_RECORDS);
+  const infoIds = rec.items.filter((i) => i.level === 'info').map((i) => i.matches[0].r.id);
+  assert.equal(new Set(infoIds).size, infoIds.length, '참고 기록 중복 없음');
+  const needIds = new Set(rec.items.filter((i) => i.level === 'need').flatMap((i) => i.matches.map((m) => m.r.id)));
+  assert.ok(infoIds.every((id) => !needIds.has(id)), '개선 필요에 쓴 기록은 참고에 다시 안 씀');
+  const typed = SAMPLE_RECORDS.map((r) => (r.id === 'K1' ? { ...r, type: '연산' } : r));
+  const one = parseSequenceCsv('step,unit,action,time_s,type\nA,정렬,Align,11,이동').steps;
+  assert.equal(recommend(one, typed).items.find((i) => i.step === 'A')?.matches.length ?? 0, 0, '분류 다르면 제외');
+  assert.ok(recommend(one, SAMPLE_RECORDS).items[0].matches.length > 0, '기록에 분류가 없으면 이름으로만');
+  const an = analyzeSequence(steps);
+  close(an.unitBalance, an.unitSpans.reduce((a, x) => a + x.perPartS, 0) / (an.unitSpans.length * an.ctS), 1e-12);
+  assert.ok(an.unitBalance > an.balance, '축 단위 자원 밸런스보다 유닛 밸런스가 의미 있게 큼');
+  assert.equal(an.nearCount, an.units.filter((u) => u.status === 'near').length + an.unitSpans.filter((x) => x.status === 'near').length);
+  assert.ok(validateRecord({ ...SAMPLE_RECORDS[0], type: '점프' }).some((e) => e.includes('동작 분류')));
+});
+
+test('동작 분류가 없는 기록은 이전 ID 형식 유지, 있으면 다른 ID', () => {
+  const r = { equipment: 'E', unit: 'U', action: 'a', beforeS: 2, afterS: 1, date: '2026-01-01', note: 'n' };
+  const key = ['E', 'U', 'a', 2, 1, '2026-01-01', 'n', '', '', '', ''].map((x) => String(x).trim()).join('|');
+  let h = 0x811c9dc5;
+  for (let i = 0; i < key.length; i++) { h ^= key.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  assert.equal(recordId(r), `R-${h.toString(16).padStart(8, '0')}`);
+  assert.notEqual(recordId({ ...r, type: '이동' }), recordId(r));
 });

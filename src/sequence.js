@@ -250,6 +250,9 @@ export function analyzeSequence(steps, overrides = {}, { pipeline = true } = {})
   return {
     units, ctS, uph: 3600 / ctS, bottleneck: ctBy.kind === 'unit' ? ctBy.name : bn.unit, bottleneckStep: bnStep.step,
     balance: units.reduce((a, u) => a + u.loadS, 0) / (units.length * ctS),
+    // 유닛 밸런스: 스테이션끼리 일이 고르게 나뉘었는지(축 단위로 잘게 쪼개도 의미가 유지됨)
+    unitBalance: unitSpans.reduce((a, x) => a + x.perPartS, 0) / (unitSpans.length * ctS),
+    nearCount: units.filter((u) => u.status === 'near').length + unitSpans.filter((x) => x.status === 'near').length,
     makespanS: sched.makespan, schedule: sched.items, resourceWaitS: sched.resourceWaitS, pipeline,
     unitSpans, ctBy, byType,
   };
@@ -344,6 +347,7 @@ export function validateRecord(r, { requireAudit = false } = {}) {
   }
   if (requireAudit || has('workHours')) { if (!(Number.isFinite(r.workHours) && r.workHours > 0 && r.workHours <= 1000)) e.push('작업 시간[h]은 0 초과 1,000 이하여야 합니다.'); }
   if (has('vendor') && (typeof r.vendor !== 'string' || r.vendor.length > NAME_MAX)) e.push(`업체명은 ${NAME_MAX}자 이하 글자여야 합니다.`);
+  if (has('type') && !STEP_TYPES.includes(r.type)) e.push(`동작 분류는 ${STEP_TYPES.join('·')} 중 하나여야 합니다.`);
   return e;
 }
 
@@ -361,7 +365,7 @@ export function filterRecords(records, { q = '', from = '', to = '' } = {}) {
 
 // 기록 내용으로 만든 식별자(FNV-1a). id가 없는 기록끼리도 내용이 다르면 겹치지 않고, 같은 기록은 같은 값이 된다.
 export function recordId(r) {
-  const key = [r.equipment, r.unit, r.action, r.beforeS, r.afterS, r.date, r.note, r.owner ?? '', r.actionDate ?? '', r.vendor ?? '', r.workHours ?? ''].map((x) => String(x).trim()).join('|');
+  const key = [r.equipment, r.unit, r.action, r.beforeS, r.afterS, r.date, r.note, r.owner ?? '', r.actionDate ?? '', r.vendor ?? '', r.workHours ?? '', ...(r.type ? [r.type] : [])].map((x) => String(x).trim()).join('|'); // 분류가 없으면 이전 형식 그대로(기존 ID 유지)
   let h = 0x811c9dc5;
   for (let i = 0; i < key.length; i++) { h ^= key.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
   return `R-${h.toString(16).padStart(8, '0')}`;
@@ -384,6 +388,7 @@ export function parseKnowledge(text) {
       if (r.actionDate) rec.actionDate = r.actionDate;
       if (r.vendor) rec.vendor = r.vendor.trim();
       if (Number.isFinite(r.workHours)) rec.workHours = r.workHours;
+      if (r.type) rec.type = r.type;
       records.push(rec);
     }
   });
@@ -410,6 +415,7 @@ export function recommend(steps, records, { minAction = 0.5, top = 3, pipeline =
     const su = prep(s.unit);
     const matches = [];
     for (const p of prepared) {
+      if (s.type && p.r.type && s.type !== p.r.type) continue; // 동작 분류가 둘 다 있으면 같은 분류끼리만
       const act = nameSimilarity(sa, p.action);
       if (act < minAction) continue;
       const un = nameSimilarity(su, p.unit);
@@ -431,6 +437,16 @@ export function recommend(steps, records, { minAction = 0.5, top = 3, pipeline =
   }
   const order = { need: 0, watch: 1, info: 2 };
   items.sort((a, b) => order[a.level] - order[b.level] || b.unitLoad - a.unitLoad || b.timeS - a.timeS);
+  // '참고'는 같은 기록이 여러 동작에 반복되지 않게, 기록마다 점수가 가장 높은 동작 하나에만 붙인다(개선 필요·병목 후보는 그대로).
+  const best = new Map();
+  for (const it of items) if (it.level === 'info') { const m = it.matches[0]; const cur = best.get(m.r.id); if (!cur || m.score > cur.score) best.set(m.r.id, { step: it.step, score: m.score }); }
+  const usedByNeed = new Set(items.filter((it) => it.level === 'need').flatMap((it) => it.matches.map((m) => m.r.id)));
+  for (let k = items.length - 1; k >= 0; k--) {
+    const it = items[k];
+    if (it.level !== 'info') continue;
+    const id = it.matches[0].r.id;
+    if (usedByNeed.has(id) || best.get(id).step !== it.step) items.splice(k, 1);
+  }
   // '개선 필요' 동작을 모두 과거 개선 비율만큼 줄였을 때의 예상 CT
   const ov = Object.create(null);
   for (const it of items) if (it.level === 'need' && it.estS) ov[it.step] = it.estS;

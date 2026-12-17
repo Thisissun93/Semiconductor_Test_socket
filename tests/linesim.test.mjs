@@ -115,3 +115,57 @@ test('리뷰 반영: 정적 CAPA가 0이면 차이 비율은 null(화면은 계�
   assert.equal(r.gapPct, null);
   assert.equal(r.throughput.mean, 0);
 });
+
+test('계획 정지: 정해진 간격으로 멈추고 측정 비율 = 계획 정지 ÷ 월 가동 시간, 고장 몫 MTBF는 가동률에서 계획 정지를 뺀 값', async () => {
+  const { unplannedAvailability, lossWaterfall } = await import('../src/linesim.js');
+  const one = { name: 'X', ctMin: 1, machines: 2, availability: 0.9, reworkRate: 0, cv: 0, mttrMin: 30, batch: 1, plannedH: 30, plannedPerMonth: 3 };
+  close4(unplannedAvailability(one, 600), 0.9 / 0.95);
+  const r = simulateLine([one], { hours: 600, warmupHours: 0, reps: 2 });
+  assert.ok(Math.abs(r.steps[0].planned - 30 / 600) < 1e-9, `계획 정지 비율 ${r.steps[0].planned}`);
+  assert.ok(Math.abs(r.steps[0].down - 0.1) < 0.02, `전체 정지 ${r.steps[0].down}`);
+  const only = simulateLine([{ ...one, availability: 0.95 }], { hours: 600, warmupHours: 0, reps: 2 });
+  assert.ok(Math.abs(only.steps[0].down - 0.05) < 1e-9, '고장 없이 계획 정지만');
+  close4(only.throughput.mean, 2 * 570 * 60);
+  assert.ok(validateSim([{ ...one, plannedH: 70 }], { hours: 600, warmupHours: 0, reps: 2 }).some((e) => e.includes('가동률 손실')));
+  assert.ok(validateSim([{ ...one, plannedPerMonth: 0 }], { hours: 600, warmupHours: 0, reps: 2 }).some((e) => e.includes('횟수')));
+  assert.ok(validateSim([{ ...one, idealCtMin: 2 }], { hours: 600, warmupHours: 0, reps: 2 }).some((e) => e.includes('이상 사이클타임')));
+  // 손실 폭포: 막대 합 + 양품 생산 시간 = 계획 시간, 양품 개수 = 처리량
+  const w = lossWaterfall({ ...one, idealCtMin: 0.8, reworkRate: 0.25 }, { busy: 0.8, down: 0.1, planned: 0.05, blocked: 0.04, starved: 0.06 }, 600);
+  close4(w.bars.reduce((a, b) => a + b.h, 0) + w.goodH, 1200);
+  close4(w.bars.find((b) => b.key === 'speed').h, 960 * 0.2);
+  close4(w.goodUnits, (960 * 60) / (1 * 1.25));
+});
+
+test('계획 정지가 없으면 결과가 이전과 완전히 같음(난수열 불변)', () => {
+  const a = simulateOnce(DEFAULT_STEPS.map(withSimDefaults), { hours: 100, warmupHours: 10, seed: 9 });
+  const b = simulateOnce(DEFAULT_STEPS.map((s) => withSimDefaults({ ...s, plannedH: 0, plannedPerMonth: 0 })), { hours: 100, warmupHours: 10, seed: 9 });
+  assert.equal(a.throughput, b.throughput);
+  assert.deepEqual(a.steps.map((x) => x.down), b.steps.map((x) => x.down));
+});
+
+test('CT 단축 개선안은 이상 CT도 함께 맞춤(이상 CT ≤ CT 유지)', () => {
+  const a = applyOption(DEFAULT_STEPS, { type: 'ct', step: '⑦ 탈형·후가공', amount: 10, costM: 1 }).find((x) => x.name === '⑦ 탈형·후가공');
+  assert.ok(Math.abs(a.ctMin - 5.4 * 0.9) < 1e-12 && Math.abs(a.idealCtMin - a.ctMin) < 1e-12);
+  const b = applyOption(DEFAULT_STEPS.map((s) => (s.name === '⑦ 탈형·후가공' ? { ...s, idealCtMin: 4.0 } : s)), { type: 'ct', step: '⑦ 탈형·후가공', amount: 10, costM: 1 }).find((x) => x.name === '⑦ 탈형·후가공');
+  assert.equal(b.idealCtMin, 4.0);
+  const c = applyOption(DEFAULT_STEPS.map((s) => (s.name === '⑦ 탈형·후가공' ? { ...s, idealCtMin: 5.0 } : s)), { type: 'ct', step: '⑦ 탈형·후가공', amount: 10, costM: 1 }).find((x) => x.name === '⑦ 탈형·후가공');
+  assert.ok(Math.abs(c.idealCtMin - 4.86) < 1e-12);
+  assert.equal(validateSim(applyOption(DEFAULT_STEPS, { type: 'ct', step: '⑦ 탈형·후가공', amount: 10, costM: 1 }), { hours: 600, warmupHours: 0, reps: 2 }).length, 0);
+});
+
+test('MTTR 안은 계획 정지를 뺀 고장 몫에만 적용(계획 정지 있는 단계도 검증 통과)', () => {
+  const steps = DEFAULT_STEPS.map((s) => (s.name === '⑧ 검사' ? { ...s, plannedH: 34.1, plannedPerMonth: 21 } : s));
+  const out = applyOption(steps, { type: 'mttr', step: '⑧ 검사', amount: 50, costM: 1 }, 600);
+  const s = out.find((x) => x.name === '⑧ 검사');
+  const keep = 1 - 34.1 / 600, au = 0.9 / keep, mtbf = (60 * au) / (1 - au);
+  assert.ok(Math.abs(s.availability - (mtbf / (mtbf + 30)) * keep) < 1e-12);
+  assert.ok(s.availability < 0.9 + (1 - 0.9) && s.availability > 0.9);
+  assert.equal(validateSim(out, { hours: 600, warmupHours: 0, reps: 2 }).length, 0);
+});
+
+test('시각 0에 걸친 계획 정지도 남은 시간만큼 반영(예열 0)', () => {
+  const steps = [{ name: 'A', machines: 1, ctMin: 1, idealCtMin: 1, availability: 0.2, reworkRate: 0, cv: 0, mttrMin: 60, buffer: 10, batch: 1, plannedH: 80, plannedPerMonth: 1 }];
+  const r = simulateLine(steps, { hours: 100, warmupHours: 0, reps: 2, seed: 1 });
+  assert.ok(Math.abs(r.steps[0].planned - 0.8) < 1e-9, String(r.steps[0].planned));
+  assert.ok(r.throughput.mean <= 20 * 60 + 1, String(r.throughput.mean));
+});

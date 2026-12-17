@@ -9,6 +9,7 @@
 //                      > 1.3  → '방법 개선·지침 현실화'
 // SMED 외부화          = 내부 작업 중 '미리 할 수 있음' 표시된 작업 → 설비 정지 시간에서 뺌
 // Auto kit 후보        = 모델 교체·소모품 교체의 수작업 내부 작업(외부화 대상 제외) → 자동화 후 남는 비율[%]만큼만 남김
+// 수행 강화 증가분     = '수행 강화' 작업은 지침대로 하면 실측 → 지침 시간으로 늘어남 → 개선 후 정지 시간에 더한다
 // Auto kit 회수 기간[월] = 투자비[백만원] × 1,000,000 ÷ ( 절감 시간[h/월] × 시간당 정지 손실[원/h] )
 
 export const DT_CATEGORIES = ['정기 PM', '모델 교체', '소모품 교체', '고장 수리', '품질 확인', '기타'];
@@ -121,7 +122,7 @@ export function analyzeDowntime(tasks, { planHours, autoRemainPct = 20 } = {}) {
     const j = judgeTask(t);
     const eff = effectiveMin(t);
     let g = map.get(t.instruction);
-    if (!g) { g = { instruction: t.instruction, category: t.category, freq: t.freq, tasks: [], stdMin: 0, effMin: 0, internalStdMin: 0, internalEffMin: 0, manualInternalMin: 0, smedMin: 0, autoMin: 0 }; map.set(t.instruction, g); }
+    if (!g) { g = { instruction: t.instruction, category: t.category, freq: t.freq, tasks: [], stdMin: 0, effMin: 0, internalStdMin: 0, internalEffMin: 0, manualInternalMin: 0, smedMin: 0, autoMin: 0, enforceAddMin: 0 }; map.set(t.instruction, g); }
     g.tasks.push({ ...t, ...j, effMin: eff });
     g.stdMin += t.stdMin;
     g.effMin += eff;
@@ -131,16 +132,17 @@ export function analyzeDowntime(tasks, { planHours, autoRemainPct = 20 } = {}) {
       if (t.mode === '수작업') g.manualInternalMin += eff;
       if (t.externalizable) g.smedMin += eff;
       if (j.flags.some((f) => f.code === 'auto')) g.autoMin += eff;
+      if (j.flags.some((f) => f.code === 'enforce')) g.enforceAddMin += Math.max(0, t.stdMin - eff);
     }
   }
   const groups = [...map.values()].map((g) => {
     const afterSmed = g.internalEffMin - g.smedMin;
     const autoSave = g.autoMin * (1 - autoRemainPct / 100);
-    const afterAuto = afterSmed - autoSave;
+    const afterAuto = afterSmed - autoSave + g.enforceAddMin; // 수행 강화로 늘어나는 시간을 다시 더함
     return {
       ...g, afterSmedMin: afterSmed, afterAutoMin: afterAuto, autoSaveMin: autoSave,
       monthlyH: (g.internalEffMin * g.freq) / 60, monthlyStdH: (g.internalStdMin * g.freq) / 60,
-      smedSaveH: (g.smedMin * g.freq) / 60, autoSaveH: (autoSave * g.freq) / 60, afterH: (afterAuto * g.freq) / 60,
+      smedSaveH: (g.smedMin * g.freq) / 60, autoSaveH: (autoSave * g.freq) / 60, enforceAddH: (g.enforceAddMin * g.freq) / 60, afterH: (afterAuto * g.freq) / 60,
     };
   });
   groups.sort((a, b) => b.monthlyH - a.monthlyH);
@@ -149,7 +151,8 @@ export function analyzeDowntime(tasks, { planHours, autoRemainPct = 20 } = {}) {
   const monthlyH = sum('monthlyH');
   const afterH = sum('afterH');
   return {
-    groups, byCategory, monthlyH, monthlyStdH: sum('monthlyStdH'), smedSaveH: sum('smedSaveH'), autoSaveH: sum('autoSaveH'), afterH,
+    groups, byCategory, monthlyH, monthlyStdH: sum('monthlyStdH'), smedSaveH: sum('smedSaveH'), autoSaveH: sum('autoSaveH'), enforceAddH: sum('enforceAddH'), afterH,
+    eventsPerMonth: groups.reduce((a, g) => a + g.freq, 0),
     downRate: monthlyH / planHours, afterRate: afterH / planHours, availabilityGain: (monthlyH - afterH) / planHours,
     flagCounts: tasks.reduce((acc, t) => { for (const f of judgeTask(t).flags) acc[f.code] = (acc[f.code] || 0) + 1; return acc; }, {}),
   };
