@@ -6,13 +6,30 @@ import { SPEC, MODEL, LOT_DEFS, TRACE, MIX_BATCHES, MATERIAL_LOTS, RECIPES, NOW,
 import { segmentsFromEvents, mixState, recipeTargets, inputCheck, traceSocketLot, batchForSocket, forwardTrace, commonality, inventory, hoursBetween } from './genealogy.js';
 import { potLifeAt, settlingMmPerH, remixIntervalH, usableLifeH, evaluateBatch, fifoOrder, batchLoss, recommendedBatchKg, STATUS_INFO, DEFAULT_RULES, DEFAULT_SETTLE, DEFAULT_PLAN } from './potlife.js';
 import { evaluate } from './trace.js';
-import { withSimDefaults, validateSim } from './linesim.js';
+import { withSimDefaults, validateSim, lossWaterfall } from './linesim.js';
 import { parseDowntimeCsv, analyzeDowntime, autoKitPayback, SAMPLE_DT, DT_CATEGORIES } from './downtime.js';
 import { OPTION_TYPES, MACHINE_COST, defaultOptions, validateOption } from './invest.js';
 import { parseSequenceCsv, analyzeSequence, improvementEffect, resOf, validateRecord, parseKnowledge, recordId, MAX_RECORDS, SAMPLE_SEQ_C, SAMPLE_SEQ_D, designChecks, filterRecords, STEP_TYPES, recommend, buildPrompt, SAMPLE_SEQ_A, SAMPLE_SEQ_B, SAMPLE_RECORDS } from './sequence.js';
 import { SHAPE_INFO, MODULE_PRESETS, DEFAULT_WARP, LIMITS, validateWarpInput, pinGrid, compareSockets, allowableWarpUm, minStrokeFor, gapMap, moduleIndex } from './warpage.js';
 
 const KB_KEY = 'sts.kb.v1'; // state 초기화(loadKb)보다 먼저 선언해야 한다
+
+// 라인 기본값: ⑧ 검사의 계획 정지는 비가동 분석 예시(소켓 검사기 D 작업 지침)에서 계산해 연결한다(설비 1대당 h/월).
+function defaultLineSteps() {
+  const steps = DEFAULT_STEPS.map((s) => withSimDefaults({ ...s }));
+  try {
+    const a = analyzeDowntime(parseDowntimeCsv(SAMPLE_DT).tasks, { planHours: DEFAULT_HOURS });
+    const st = steps.find((x) => x.name === '⑧ 검사');
+    if (st) { st.plannedH = Math.round(a.monthlyH * 10) / 10; st.plannedPerMonth = a.eventsPerMonth; }
+  } catch { /* 예시가 깨져도 라인은 계획 정지 없이 동작 */ }
+  return steps;
+}
+// 사이클타임을 바꿀 때 이상 사이클타임도 맞춘다: 같게 두었으면 같이 바꾸고, 새 CT보다 크면 CT로 낮춘다.
+function setCt(step, v) {
+  const same = Math.abs((step.idealCtMin ?? step.ctMin) - step.ctMin) < 1e-12;
+  step.ctMin = v;
+  if (same || !(step.idealCtMin <= v)) step.idealCtMin = v;
+}
 const $main = document.getElementById('main');
 const $tip = document.getElementById('tip');
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -46,7 +63,7 @@ const state = {
   socket: lots[0].worst,
   view: 'top',
   upload: null, // { name, grid, errors }
-  steps: DEFAULT_STEPS.map((s) => withSimDefaults({ ...s })),
+  steps: defaultLineSteps(),
   sim: { warmupHours: 72, reps: 5, marginWon: 20000 },
   simRes: null, // { key, res }
   sweepRes: null, // { key, rows }
@@ -55,6 +72,10 @@ const state = {
   simBusy: '', // 'line' | 'sweep' | 'invest'
   simErr: '',
   seqPipeline: true,
+  scenRes: null, // 시나리오 A·B 시뮬레이션 { key, base, baseHalf, rows }
+  wfStep: '', // 손실 폭포 단계(비우면 동적 병목)
+  reflectCheck: null, // 라인 반영 차이 확인(2배 넘게 다르면 두 번 눌러야 반영)
+  reflectStep: '⑧ 검사',
   hours: DEFAULT_HOURS,
   demand: DEFAULT_DEMAND,
   rules: { ...DEFAULT_RULES },
@@ -69,7 +90,7 @@ const state = {
   warp: { ...DEFAULT_WARP },
   capaView: 'line', // line | seq
   equips: [
-    { id: 'D', name: '소켓 검사기 D(세분화 예시 · 동작 44개 · 동시 동작)', steps: parseSequenceCsv(SAMPLE_SEQ_D).steps, drawing: null },
+    { id: 'D', name: '소켓 검사기 D(세분화 예시 · 동시 동작)', aliases: ['소켓 검사기 D(세분화 예시 · 동작 44개 · 동시 동작)'], steps: parseSequenceCsv(SAMPLE_SEQ_D).steps, drawing: null },
     // aliases: 예전 버전의 예시 이름. 그 이름으로 저장된 개선 기록도 같은 설비로 본다(자기 기록을 권고 근거로 쓰지 않게).
     { id: 'A', name: '소켓 검사기 A(간단 예시 · 운영 중)', aliases: ['소켓 검사기 A(예시 · 운영 중)'], steps: parseSequenceCsv(SAMPLE_SEQ_A).steps, drawing: null },
     { id: 'B', name: '설계안 B(간단 예시 · 신규 설비)', aliases: ['설계안 B(예시 · 신규 설비)'], steps: parseSequenceCsv(SAMPLE_SEQ_B).steps, drawing: null },
@@ -472,7 +493,15 @@ function renderCapa() {
     const bnStep = state.steps.find((s) => s.name === bnName);
     const sA = scenario(state.steps, state.hours, state.demand, bnName, { reworkRate: Math.max(0, bnStep.reworkRate - 0.028) });
     const sB = scenario(state.steps, state.hours, state.demand, bnName, { machines: bnStep.machines + 1 });
-    const card = (name, desc, r, delta, dp) => `<div><strong>${name}</strong><span class="muted">${desc}</span><span style="font-size:22px;font-weight:700">${int(r.capacity)} 개/월</span>${delta === null ? '<span class="muted">기준</span>' : `<span class="ok">${delta >= 0 ? '+' : ''}${int(delta)} 개/월 (${dp === null ? '기준 0 · 증감률 계산 불가' : `${dp.toFixed(1)}%`})</span>`}<span class="muted">병목: ${esc(r.bottleneck)}</span></div>`;
+    const scen = scenarioSim();
+    const dyn = (k) => {
+      if (!scen) return '<span class="muted">시뮬레이션: 아래 \'시뮬레이션 실행\' 후 표시</span>';
+      if (scen.busy) return '<span class="muted">시뮬레이션 계산 중…</span>';
+      if (k === 0) return `<span class="muted">시뮬레이션 ${int(scen.base)} ± ${int(scen.baseHalf)} 개/월</span>`;
+      const r = scen.rows[k - 1];
+      return r ? `<span class="${r.simDelta.mean - r.simDelta.half > 0 ? 'ok' : 'muted'}">시뮬레이션 ${r.simDelta.mean >= 0 ? '+' : ''}${int(r.simDelta.mean)} ± ${int(r.simDelta.half)} 개/월</span>` : '<span class="muted">시뮬레이션 해당 없음</span>';
+    };
+    const card = (name, desc, r, delta, dp, k) => `<div><strong>${name}</strong><span class="muted">${desc}</span><span style="font-size:22px;font-weight:700">${int(r.capacity)} 개/월</span>${delta === null ? '<span class="muted">정적 계산 기준</span>' : `<span class="ok">정적 ${delta >= 0 ? '+' : ''}${int(delta)} 개/월 (${dp === null ? '기준 0 · 증감률 계산 불가' : `${dp.toFixed(1)}%`})</span>`}${dyn(k)}<span class="muted">정적 병목: ${esc(r.bottleneck)}</span></div>`;
     body = `
     <section class="card" aria-label="결과">
       <div class="head"><h2>단계별 부하율</h2><span class="muted">부하율[%] = 월 수요[개/월] ÷ 월 처리능력[개/월] · 95% 이상 주황</span></div>
@@ -483,16 +512,17 @@ function renderCapa() {
     </section>
     <section class="card" aria-label="시나리오 비교"><h2>시나리오 비교 · 병목 단계 한 곳만 바꿀 때</h2>
       <div class="scen">
-        ${card('기준', '현재 입력값', res, null, 0)}
-        ${card(`A. 재작업률 ${pct(bnStep.reworkRate)} → ${pct(Math.max(0, bnStep.reworkRate - 0.028))}`, '원인 분석으로 재작업을 2.8%p 줄인 경우', sA.next, sA.delta, sA.deltaPct)}
-        ${card(`B. 설비 ${bnStep.machines}대 → ${bnStep.machines + 1}대`, '병목 단계에 설비 1대 추가', sB.next, sB.delta, sB.deltaPct)}
+        ${card('기준', '현재 입력값', res, null, 0, 0)}
+        ${card(`A. 재작업률 ${pct(bnStep.reworkRate)} → ${pct(Math.max(0, bnStep.reworkRate - 0.028))}`, '원인 분석으로 재작업을 2.8%p 줄인 경우', sA.next, sA.delta, sA.deltaPct, 1)}
+        ${card(`B. 설비 ${bnStep.machines}대 → ${bnStep.machines + 1}대`, '병목 단계에 설비 1대 추가', sB.next, sB.delta, sB.deltaPct, 2)}
       </div>
-      <p class="muted" style="margin:0">설비를 늘려 병목이 다른 단계로 넘어가면, 그 단계의 부하율이 다음 투자 판단 기준이 됩니다.</p>
+      <p class="muted" style="margin:0">설비를 늘려 병목이 다른 단계로 넘어가면, 그 단계의 부하율이 다음 투자 판단 기준이 됩니다. 시뮬레이션 값은 기준안과 같은 난수열로 비교한 증가분(95% 신뢰구간)입니다.</p>
     </section>
     ${simSection(res)}`;
   }
   $main.innerHTML = `
   ${header('CAPA 시뮬레이터 · what-if', capaSeg())}
+  ${conclusionBar()}
   <section class="card" aria-label="입력">
     <div class="head"><h2>입력값</h2><span class="muted">모든 값은 사용자가 넣는 가정값입니다. 실제 라인 값이 아닙니다.</span></div>
     <p class="muted mono" style="margin:0">월 처리능력[개/월] = 설비 대수[대] × 월 가동 시간[h/월] × 60[min/h] × 가동률[%] ÷ ( 사이클타임[min/개·대] × (1 + 재작업률[%]) )</p>
@@ -515,13 +545,14 @@ function renderCapa() {
     const s = state.steps[Number(el.dataset.i)];
     const v = Number(el.value);
     const k = el.dataset.k;
-    s[k] = k === 'availability' || k === 'reworkRate' ? v / 100 : v;
+    if (k === 'ctMin') setCt(s, v);
+    else s[k] = k === 'availability' || k === 'reworkRate' ? v / 100 : v;
     render();
   }));
   bindSim();
   $main.querySelector('#hours').addEventListener('change', (e) => { state.hours = Number(e.target.value); render(); });
   $main.querySelector('#demand').addEventListener('change', (e) => { state.demand = Number(e.target.value); render(); });
-  $main.querySelector('#reset').addEventListener('click', () => { state.steps = DEFAULT_STEPS.map((s) => withSimDefaults({ ...s })); state.dtApplied = {}; state.hours = DEFAULT_HOURS; state.demand = DEFAULT_DEMAND; render(); });
+  $main.querySelector('#reset').addEventListener('click', () => { state.steps = defaultLineSteps(); state.dtApplied = {}; state.hours = DEFAULT_HOURS; state.demand = DEFAULT_DEMAND; render(); });
   bindCapaSeg();
 }
 
@@ -544,7 +575,7 @@ function runJob(kind, args) {
   return new Promise((resolve, reject) => { const id = ++jobId; pending.set(id, { resolve, reject }); worker.postMessage({ id, kind, args }); });
 }
 const simKey = () => JSON.stringify([state.steps, state.hours, state.sim.warmupHours, state.sim.reps]);
-const SIM_COLS = [['cv', 'CT 변동계수 CV [-]', 0.05], ['mttrMin', 'MTTR [min]', 5], ['buffer', '앞 버퍼 [개]', 1], ['batch', '배치 크기 [개]', 1]];
+const SIM_COLS = [['cv', 'CT 변동계수 CV [-]', 0.05], ['mttrMin', 'MTTR [min]', 5], ['plannedH', '계획 정지 [h/월·대]', 1], ['plannedPerMonth', '계획 정지 횟수 [회/월]', 1], ['idealCtMin', '이상 CT [min/개·대]', 0.1], ['buffer', '앞 버퍼 [개]', 1], ['batch', '배치 크기 [개]', 1]];
 const STACK = [['busy', '가공', '#1d4ed8'], ['down', '고장', '#c2410c'], ['blocked', '배출 대기(뒤 공정 꽉 참)', '#a78bfa'], ['starved', '자재 대기(앞 공정 지연)', '#cbd5e1']];
 
 function lineChart(rows, demand) {
@@ -557,7 +588,10 @@ function lineChart(rows, demand) {
   const y2 = (v) => T + (1 - v / ltMax) * (H - T - B);
   const path = (f) => rows.map((r, i) => `${i ? 'L' : 'M'}${xs[i].toFixed(1)},${f(r).toFixed(1)}`).join('');
   const dy = y1(demand);
+  const ticks = Array.from({ length: 5 }, (_, k) => thMin + ((thMax - thMin) * k) / 4);
   return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:${W}px;height:auto" role="img" aria-label="버퍼 크기별 처리량과 리드타임">
+    ${ticks.map((v) => `<line x1="${L}" x2="${W - R}" y1="${y1(v)}" y2="${y1(v)}" stroke="#e2e8f0"/><text x="${L - 8}" y="${y1(v) + 4}" text-anchor="end" font-size="11" fill="#1d4ed8">${int(v)}</text>`).join('')}
+    ${[0.25, 0.5, 0.75, 1].map((f) => `<text x="${W - R + 8}" y="${y2(ltMax * f) + 4}" font-size="11" fill="#c2410c">${f1(ltMax * f)}</text>`).join('')}
     <line x1="${L}" x2="${W - R}" y1="${H - B}" y2="${H - B}" stroke="#94a3b8"/>
     ${demand >= thMin && demand <= thMax ? `<line x1="${L}" x2="${W - R}" y1="${dy}" y2="${dy}" stroke="#16a34a" stroke-dasharray="5 4"/><text x="${W - R - 4}" y="${dy - 5}" text-anchor="end" font-size="11" fill="#16a34a">수요 ${int(demand)} 개/월</text>` : ''}
     ${rows.map((r, i) => `<line x1="${xs[i]}" x2="${xs[i]}" y1="${y1(r.throughput.mean - r.throughput.half)}" y2="${y1(r.throughput.mean + r.throughput.half)}" stroke="#1d4ed8" stroke-width="2"/>`).join('')}
@@ -565,9 +599,9 @@ function lineChart(rows, demand) {
     <path d="${path((r) => y2(r.avgLeadH))}" fill="none" stroke="#c2410c" stroke-width="2" stroke-dasharray="6 3"/>
     ${rows.map((r, i) => `<circle cx="${xs[i]}" cy="${y1(r.throughput.mean)}" r="4" fill="#1d4ed8"/><circle cx="${xs[i]}" cy="${y2(r.avgLeadH)}" r="3" fill="#c2410c"/><text x="${xs[i]}" y="${H - B + 16}" text-anchor="middle" font-size="11" fill="#475569">${r.buffer}</text>`).join('')}
     <text x="${(L + W - R) / 2}" y="${H - 6}" text-anchor="middle" font-size="11" fill="#475569">모든 단계 앞 버퍼 [개] (배치 단계는 배치 크기 이상)</text>
-    <text x="${L - 8}" y="${y1(thMax) + 4}" text-anchor="end" font-size="11" fill="#1d4ed8">${int(thMax)}</text><text x="${L - 8}" y="${y1(thMin)}" text-anchor="end" font-size="11" fill="#1d4ed8">${int(thMin)}</text>
+
     <text x="4" y="12" font-size="11" fill="#1d4ed8">처리량 [개/월]</text>
-    <text x="${W - 4}" y="12" text-anchor="end" font-size="11" fill="#c2410c">리드타임 [h]</text><text x="${W - R + 8}" y="${y2(ltMax) + 4}" font-size="11" fill="#c2410c">${f1(ltMax)}</text><text x="${W - R + 8}" y="${y2(ltMax / 2) + 4}" font-size="11" fill="#c2410c">${f1(ltMax / 2)}</text>
+    <text x="${W - 4}" y="12" text-anchor="end" font-size="11" fill="#c2410c">리드타임 [h]</text>
   </svg>`;
 }
 
@@ -579,8 +613,8 @@ function simSection(staticRes) {
   const stale = state.simRes && !sr;
   const busy = state.simBusy;
   const names = steps.map((s) => s.name);
-  const inputs = `<div class="scroll"><table><thead><tr><th>단계</th>${SIM_COLS.map(([, l]) => `<th>${l}</th>`).join('')}<th>MTBF [min] · 가동률에서 계산</th></tr></thead><tbody>
-    ${steps.map((s, i) => `<tr><td><strong>${esc(s.name)}</strong></td>${SIM_COLS.map(([k, l, st]) => (k === 'buffer' && i === 0 ? '<td class="muted">자재 무한 공급</td>' : `<td><input type="number" class="cap-in" data-si="${i}" data-sk="${k}" step="${st}" value="${s[k]}" aria-label="${esc(s.name)} ${l}"></td>`)).join('')}<td>${s.availability >= 1 ? '고장 없음' : int((s.mttrMin * s.availability) / (1 - s.availability))}</td></tr>`).join('')}
+  const inputs = `<div class="scroll"><table class="simtbl"><thead><tr><th>단계</th>${SIM_COLS.map(([, l]) => `<th>${l}</th>`).join('')}<th>MTBF [min] · 고장 몫 가동률에서 계산</th></tr></thead><tbody>
+    ${steps.map((s, i) => `<tr><td><strong>${esc(s.name)}</strong></td>${SIM_COLS.map(([k, l, st]) => (k === 'buffer' && i === 0 ? '<td class="muted">자재 무한 공급</td>' : `<td><input type="number" class="cap-in" data-si="${i}" data-sk="${k}" step="${st}" value="${s[k]}" aria-label="${esc(s.name)} ${l}"></td>`)).join('')}<td>${(() => { const au = (s.plannedH || 0) < state.hours ? Math.min(1, s.availability / (1 - (s.plannedH || 0) / state.hours)) : 1; return au >= 1 ? '고장 없음' : int((s.mttrMin * au) / (1 - au)); })()}</td></tr>`).join('')}
     </tbody></table></div>`;
   let out = '';
   if (sr) {
@@ -594,6 +628,7 @@ function simSection(staticRes) {
       ${kpi('수요 대비 [개/월]', short > 0 ? `−${int(short)}` : `+${int(-short)}`, short > 0 ? '부족' : '여유', short > 0)}
       ${kpi('평균 WIP [개]', f1(sr.avgWip), `리드타임 평균 ${f1(sr.avgLeadH)} h · P90 ${f1(sr.p90LeadH)} h`)}
     </section>
+    ${waterfallSection(sr)}
     <section class="card" aria-label="단계별 시간 구성">
       <div class="head"><h2>단계별 시간 구성 · 설비 시간 대비 [%]</h2><span class="muted">동적 병목 = 자재 대기도 배출 대기도 없는 시간(가공 + 고장)이 가장 큰 단계 · 첫 단계는 자재 무한 공급이라 자재 대기 없음</span></div>
       <div class="legend">${STACK.map(([, l, c]) => `<span><span class="swatch" style="background:${c};box-shadow:none"></span> ${l}</span>`).join('')}</div>
@@ -621,7 +656,7 @@ function simSection(staticRes) {
   return `
   <section class="card" aria-label="동적 시뮬레이션 입력">
     <div class="head"><h2>동적 시뮬레이션 · 정적 CAPA가 놓치는 것</h2><span class="muted">위 입력(설비 대수·사이클타임·가동률·재작업률)에 아래 4가지를 더해 이산사건 시뮬레이션 · 합성 가정값</span></div>
-    <p class="muted" style="margin:0;line-height:1.6">사이클타임은 감마 분포(평균 = 사이클타임 × 배치 크기, 변동계수 CV) · 고장은 MTBF·MTTR 지수 분포(MTBF = MTTR × 가동률 ÷ (1 − 가동률)) · 다음 단계 버퍼가 차면 부품을 든 채 배출 대기 · 배치 크기만큼 모여야 가공 · 재작업은 같은 단계에서 한 번 더 · 측정 시간 = 월 가동 시간 ${int(state.hours)} h</p>
+    <p class="muted" style="margin:0;line-height:1.6">가동률(위 입력) = 계획 정지(PM·교체, 정해진 간격으로 설비끼리 엇갈려 멈춤) + 계획 외 정지(고장) · ⑧ 검사의 계획 정지는 '비가동 분석' 예시에서 연결 · 이상 CT = 설계상 가능한 사이클타임(성능 손실 계산용, 기본 = 사이클타임) · 사이클타임은 감마 분포(평균 = 사이클타임 × 배치 크기, 변동계수 CV) · 고장은 MTBF·MTTR 지수 분포(MTBF = MTTR × 가동률 ÷ (1 − 가동률)) · 다음 단계 버퍼가 차면 부품을 든 채 배출 대기 · 배치 크기만큼 모여야 가공 · 재작업은 같은 단계에서 한 번 더 · 측정 시간 = 월 가동 시간 ${int(state.hours)} h</p>
     ${inputs}
     <div class="head">
       <label class="f">예열 [h] <input type="number" class="cap-in" id="simWarm" min="0" step="12" value="${state.sim.warmupHours}"></label>
@@ -680,7 +715,14 @@ function bindSim() {
   $main.querySelectorAll('input[data-sk]').forEach((el) => el.addEventListener('change', () => { state.steps[Number(el.dataset.si)][el.dataset.sk] = Number(el.value); render(); }));
   $main.querySelector('#simWarm')?.addEventListener('change', (e) => { state.sim.warmupHours = Number(e.target.value); render(); });
   $main.querySelector('#simReps')?.addEventListener('change', (e) => { state.sim.reps = Number(e.target.value); render(); });
-  $main.querySelector('#runSim')?.addEventListener('click', () => { const key = simKey(); go('line', simArgs(), (res) => { state.simRes = { key, res }; state.invOpts = null; }); });
+  $main.querySelector('#runSim')?.addEventListener('click', () => {
+    const key = simKey();
+    state.simBusy = 'line';
+    state.simErr = '';
+    render();
+    runJob('line', simArgs()).then((res) => { state.simRes = { key, res }; state.invOpts = null; state.simBusy = ''; runScenarios(); }).catch((err) => { state.simBusy = ''; state.simErr = err.message; render(); });
+  });
+  $main.querySelector('#wfStep')?.addEventListener('change', (e) => { state.wfStep = e.target.value.replace(/ \(동적 병목\)$/, ''); render(); });
   $main.querySelector('#runSweep')?.addEventListener('click', () => { const key = simKey(); go('sweep', [state.steps, [1, 2, 5, 10, 20, 50], { hours: state.hours, warmupHours: state.sim.warmupHours, reps: 3 }], (rows) => { state.sweepRes = { key, rows }; }); });
   $main.querySelector('#margin')?.addEventListener('change', (e) => { state.sim.marginWon = Number(e.target.value); render(); });
   $main.querySelectorAll('[data-ok]').forEach((el) => el.addEventListener('change', () => {
@@ -697,6 +739,107 @@ function bindSim() {
     const key = JSON.stringify([simKey(), state.demand, state.sim.marginWon, state.invOpts]);
     go('invest', [state.steps, state.invOpts, { hours: state.hours, demand: state.demand, marginWon: state.sim.marginWon, reps: state.sim.reps, warmupHours: state.sim.warmupHours }], (res) => { state.invRes = { key, res }; });
   });
+}
+
+// 시나리오 A·B를 기준안과 같은 난수열로 시뮬레이션(정적 카드 옆에 동적 결과를 붙이기 위해)
+function scenarioOptions() {
+  const res = lineCapacity(state.steps, state.hours, state.demand);
+  const bn = state.steps.find((x) => x.name === res.bottleneck);
+  const opts = [];
+  if (bn.reworkRate > 0) opts.push({ type: 'rework', step: bn.name, amount: Math.min(99.9, (Math.min(0.028, bn.reworkRate) / bn.reworkRate) * 100), costM: 0 });
+  else opts.push(null);
+  opts.push({ type: 'machine', step: bn.name, amount: 1, costM: 0 });
+  return opts;
+}
+function scenarioSim() {
+  const key = JSON.stringify([simKey(), state.demand]);
+  if (state.scenRes && state.scenRes.key === key) return state.scenRes;
+  return state.simBusy === 'scen' ? { busy: true } : null;
+}
+function runScenarios() {
+  const key = JSON.stringify([simKey(), state.demand]);
+  const opts = scenarioOptions();
+  const valid = opts.filter(Boolean);
+  state.simBusy = 'scen';
+  render();
+  runJob('invest', [state.steps, valid, { hours: state.hours, demand: state.demand, marginWon: 1, reps: state.sim.reps, warmupHours: state.sim.warmupHours }])
+    .then((r) => {
+      const byLabel = (o) => (o ? r.rows.find((x) => x.option.type === o.type && x.option.step === o.step) : null);
+      state.scenRes = { key, base: r.base.throughput.mean, baseHalf: r.base.throughput.half, rows: opts.map(byLabel) };
+      state.simBusy = '';
+      render();
+    })
+    .catch((err) => { state.simBusy = ''; state.simErr = err.message; render(); });
+}
+
+// 손실 폭포(가로 막대): 계획 시간에서 손실을 차례로 빼 양품 생산 시간까지
+const WF_COLOR = { planned: '#7c3aed', unplanned: '#c2410c', starved: '#94a3b8', blocked: '#a78bfa', speed: '#b45309', rework: '#dc2626' };
+function waterfallSection(sr) {
+  const names = state.steps.map((x) => x.name);
+  const pick = names.includes(state.wfStep) ? state.wfStep : sr.bottleneck;
+  const i = names.indexOf(pick);
+  const w = lossWaterfall(state.steps[i], sr.steps[i], state.hours);
+  const W = 760, L = 170, R = 150, RH = 30;
+  const rows = [{ label: '계획 시간', h: w.totalH, kind: 'total' }, ...w.bars.map((b) => ({ ...b, kind: 'loss' })), { label: '양품 생산 시간', h: w.goodH, kind: 'good' }];
+  const H = rows.length * RH + 34;
+  const x = (v) => L + (v / w.totalH) * (W - L - R);
+  let left = w.totalH;
+  const bars = rows.map((r, k) => {
+    const y = 8 + k * RH;
+    let x0; let x1; let color;
+    if (r.kind === 'total') { x0 = 0; x1 = w.totalH; color = '#1e3a5f'; } else if (r.kind === 'good') { x0 = 0; x1 = w.goodH; color = '#15803d'; } else { x1 = left; x0 = left - r.h; left = x0; color = WF_COLOR[r.key]; }
+    const valTxt = `${f1(r.h)} h (${pct(r.h / w.totalH)})`;
+    return `<text x="${L - 8}" y="${y + 17}" text-anchor="end" font-size="12" fill="#334155" font-weight="${r.kind === 'loss' ? 400 : 700}">${esc(r.label)}</text>
+      <rect x="${x(x0)}" y="${y + 4}" width="${Math.max(1, x(x1) - x(x0))}" height="${RH - 10}" rx="2" fill="${color}"/>
+      ${r.kind === 'loss' ? `<line x1="${x(x0)}" x2="${x(x0)}" y1="${y + RH - 6}" y2="${y + RH + 4}" stroke="#94a3b8" stroke-dasharray="2 2"/>` : ''}
+      <text x="${x(x1) + 6}" y="${y + 17}" font-size="11" fill="#334155">${valTxt}</text>`;
+  }).join('');
+  const isBn = pick === sr.bottleneck;
+  const top = [...w.bars].sort((a, b) => b.h - a.h)[0];
+  return `
+  <section class="card" aria-label="손실 폭포">
+    <div class="head"><h2>손실 폭포 · 어디서 시간을 잃나</h2>
+      <label class="f">단계 <select id="wfStep">${names.map((n) => `<option ${n === pick ? 'selected' : ''}>${esc(n)}${n === sr.bottleneck ? ' (동적 병목)' : ''}</option>`).join('')}</select></label>
+      <span class="muted">계획 시간 = 설비 ${int(state.steps[i].machines)}대 × ${int(state.hours)} h/월 · 손실을 차례로 빼면 양품 생산 시간 · 시뮬레이션 측정값</span></div>
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%;max-width:${W}px;height:auto" role="img" aria-label="${esc(pick)} 손실 폭포">${bars}</svg>
+    <div class="scroll"><table><thead><tr><th>손실</th><th>시간 [h/월]</th><th>계획 시간 대비 [%]</th><th>이상 속도 환산 [개/월]</th><th>줄이는 곳</th></tr></thead><tbody>
+      ${w.bars.map((b) => `<tr class="${b === top ? 'warn' : ''}"><td><span class="swatch" style="background:${WF_COLOR[b.key]};box-shadow:none"></span> ${esc(b.label)}</td><td>${f1(b.h)}</td><td>${pct(b.share)}</td><td>${int(b.units)}</td><td class="muted">${{ planned: 'C-③ 비가동 분석(외부 작업 전환·Auto kit·지침 현실화)', unplanned: 'MTTR 단축·예방 보전(투자 비교의 MTTR 안)', starved: '앞 단계 병목 해소·버퍼', blocked: '뒤 단계 앞 버퍼 증설(투자 비교의 버퍼 안)', speed: 'C-② 설비 동작 분석(고정 대기·유닛 점유)', rework: '재작업 원인 분석(A 핀 맵·B LOT 추적)' }[b.key]}</td></tr>`).join('')}
+      <tr><td><strong>양품 생산 시간</strong></td><td><strong>${f1(w.goodH)}</strong></td><td><strong>${pct(w.goodShare)}</strong></td><td><strong>${int(w.goodUnits)}</strong></td><td class="muted">≈ 이 단계 완성 수량</td></tr>
+    </tbody></table></div>
+    <p class="muted" style="margin:0">${isBn ? `동적 병목 단계라 손실 1 h는 라인 생산량 약 ${f1(60 / state.steps[i].idealCtMin * 1)} 개/월(이상 속도 × 설비 1대분)로 바로 이어집니다. 가장 큰 손실: <strong>${esc(top.label)} ${f1(top.h)} h/월</strong>.` : '병목이 아닌 단계는 시간을 줄여도 라인 생산량이 바로 늘지 않습니다(자재 대기가 늘어날 뿐).'} 이상 속도 환산[개/월] = 손실 시간 × 60 ÷ 이상 CT[min/개·대].</p>
+  </section>`;
+}
+
+// ---------- 결론 띠: CAPA 세 화면 공통 ----------
+function conclusionBar() {
+  const chips = [];
+  try {
+    const errs = state.steps.flatMap(validateStep);
+    if (!errs.length) {
+      const res = lineCapacity(state.steps, state.hours, state.demand);
+      const sr = state.simRes && state.simRes.key === simKey() ? state.simRes.res : null;
+      if (sr) {
+        const short = state.demand - sr.throughput.mean;
+        chips.push(['line', '라인', `동적 병목 <strong>${esc(sr.bottleneck)}</strong> · 시뮬레이션 ${int(sr.throughput.mean)} 개/월 · 수요 대비 <strong class="${short > 0 ? 'bad' : 'ok'}">${short > 0 ? `−${int(short)}` : `+${int(-short)}`}</strong>`]);
+      } else chips.push(['line', '라인', `정적 병목 <strong>${esc(res.bottleneck)}</strong> · ${int(res.capacity)} 개/월 · 수요 대비 ${res.shortfall > 0 ? `<strong class="bad">−${int(res.shortfall)}</strong>` : '충족'} <span class="muted">(시뮬레이션 전)</span>`]);
+      const ir = state.invRes && state.invOpts && state.invRes.key === JSON.stringify([simKey(), state.demand, state.sim.marginWon, state.invOpts]) ? state.invRes.res : null;
+      if (ir && ir.rows[0]) chips.push(['line', '1순위 조치', `<strong>${esc(ir.rows[0].label)}</strong> · +${int(ir.rows[0].simDelta.mean)} 개/월 · 회수 ${Number.isFinite(ir.rows[0].paybackMonths) ? (ir.rows[0].paybackMonths < 1 ? `${f1(ir.rows[0].paybackMonths * 30)}일` : `${f1(ir.rows[0].paybackMonths)}개월`) : '불가'}`]);
+      else chips.push(['line', '1순위 조치', '<span class="muted">투자안 평가 실행 시 표시</span>']);
+    }
+  } catch { /* 입력 오류 화면에서 따로 알림 */ }
+  try {
+    const eq = curEquip();
+    const an = analyzeSequence(eq.steps, overridesOf(eq), { pipeline: state.seqPipeline });
+    chips.push(['seq', '설비', `${esc(eq.name.replace(/\\(.*\\)$/, ''))} CT <strong>${sec(an.ctS)} s/개</strong> · ${an.ctBy.kind === 'unit' ? `${esc(an.ctBy.name)} 점유가 정함` : an.ctBy.kind === 'resource' ? `${esc(an.ctBy.name)} 부하가 정함` : '1개 처리 시간'}`]);
+  } catch { /* Sequence 오류는 해당 화면에서 */ }
+  try {
+    const p = parseDowntimeCsv(state.dt.csv);
+    if (!p.errors.length) {
+      const a = analyzeDowntime(p.tasks, { planHours: state.hours, autoRemainPct: state.dt.autoRemainPct });
+      chips.push(['down', '비가동', `월 <strong>${f1(a.monthlyH)} h</strong>(${pct(a.downRate)}) → 개선 후 ${f1(a.afterH)} h · 수행 강화 <strong>${a.flagCounts.enforce || 0}건</strong>`]);
+    }
+  } catch { /* 비가동 오류는 해당 화면에서 */ }
+  return `<nav class="concl" aria-label="CAPA 결론 요약">${chips.map(([v, k, t]) => `<button type="button" data-cv="${v}" class="${state.capaView === v ? 'on' : ''}"><span class="k">${k}</span><span>${t}</span></button>`).join('')}</nav>`;
 }
 
 function capaSeg() {
@@ -1133,7 +1276,7 @@ function renderDown() {
   <section class="kpis" aria-label="비가동 지표">
     ${kpi('월 비가동 [h/월]', f1(a.monthlyH), `실측 기준(실측 없으면 지침) · 지침 기준 ${f1(a.monthlyStdH)} h/월`)}
     ${kpi('비가동률 [%]', pct(a.downRate), `월 계획 가동 ${int(state.hours)} h/월 대비`, a.downRate > 0.05)}
-    ${kpi('개선 후 [h/월]', f1(a.afterH), `외부 작업 전환 −${f1(a.smedSaveH)} · Auto kit −${f1(a.autoSaveH)} h/월`)}
+    ${kpi('개선 후 [h/월]', f1(a.afterH), `외부 작업 전환 −${f1(a.smedSaveH)} · Auto kit −${f1(a.autoSaveH)} · 수행 강화 +${f1(a.enforceAddH)} h/월`)}
     ${kpi('가동률 개선 [%p]', `+${(a.availabilityGain * 100).toFixed(2)}`, `수행 강화 ${fc.enforce || 0}건 · 축소 검토 ${fc.shorten || 0}건 · 방법 개선 ${fc.improve || 0}건`)}
   </section>
   <section class="card" aria-label="분류별 비가동">
@@ -1153,8 +1296,8 @@ function renderDown() {
   </section>`).join('')}
   <section class="card" aria-label="정지 시간 단축 요약">
     <div class="head"><h2>정지 시간 단축 · 외부 작업 전환(SMED)과 Auto kit</h2><span class="muted">Auto kit 적용 후 남는 비율·투자비·손실 단가는 가정값</span></div>
-    <div class="scroll"><table><thead><tr><th>지침</th><th>횟수 [회/월]</th><th>현재 정지 [min/회]</th><th>외부 작업 전환 후 [min/회]</th><th>Auto kit 후 [min/회]</th><th>월 절감 [h/월]</th></tr></thead><tbody>
-      ${a.groups.map((g) => `<tr><td><strong>${esc(g.instruction)}</strong></td><td>${f1(g.freq)}</td><td>${f1(g.internalEffMin)}</td><td>${f1(g.afterSmedMin)}</td><td>${f1(g.afterAutoMin)}</td><td>${f1(g.monthlyH - g.afterH)}</td></tr>`).join('')}
+    <div class="scroll"><table><thead><tr><th>지침</th><th>횟수 [회/월]</th><th>현재 정지 [min/회]</th><th>외부 작업 전환 후 [min/회]</th><th>Auto kit 후 [min/회]</th><th>수행 강화 증가 [min/회]</th><th>개선 후 [min/회]</th><th>월 절감 [h/월]</th></tr></thead><tbody>
+      ${a.groups.map((g) => `<tr><td><strong>${esc(g.instruction)}</strong></td><td>${f1(g.freq)}</td><td>${f1(g.internalEffMin)}</td><td>${f1(g.afterSmedMin)}</td><td>${f1(g.afterSmedMin - g.autoSaveMin)}</td><td>${g.enforceAddMin > 0 ? `+${f1(g.enforceAddMin)}` : '0'}</td><td><strong>${f1(g.afterAutoMin)}</strong></td><td>${f1(g.monthlyH - g.afterH)}</td></tr>`).join('')}
     </tbody></table></div>
     <div class="head">
       <label class="f">Auto kit 후 남는 시간 [%] <input type="number" class="cap-in" data-dt="autoRemainPct" min="0" max="100" step="5" value="${d.autoRemainPct}"></label>
@@ -1164,16 +1307,18 @@ function renderDown() {
     </div>
     <div class="head">
       <label class="f">라인 CAPA 단계 <select id="dtStep">${state.steps.map((x) => `<option ${x.name === d.lineStep ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
-      <button type="button" class="btn ghost" id="dtApply">가동률 +${(a.availabilityGain * 100).toFixed(2)}%p를 라인 CAPA에 반영 →</button>
+      <button type="button" class="btn ghost" id="dtApply">계획 정지 ${f1(a.afterH)} h/월 · 가동률 +${(a.availabilityGain * 100).toFixed(2)}%p를 라인 CAPA에 반영 →</button>
       ${(() => { const ap = state.dtApplied[d.lineStep]; const cur = state.steps.find((x) => x.name === d.lineStep); return ap && cur && Math.abs(cur.availability - ap.result) < 1e-9 ? `<span class="muted">이미 반영됨: ${pct(ap.base)} → ${pct(ap.result)} · 다시 누르면 지금 개선분으로 바꿔 끼움(누적 안 함)</span>` : ''; })()}
-      <span class="muted">라인 가동률에는 이 지침 외 고장·대기도 들어 있으므로 개선분만 더합니다(최대 99%)</span>
+      <span class="muted">라인 가동률(계획 정지 + 고장)에 개선분만 더하고(최대 99%), 그 단계의 계획 정지 시간·횟수를 개선 후 값으로 바꿉니다(시뮬레이션에서 정해진 간격으로 멈춤)</span>
     </div>
   </section>`;
       state.dtGain = a.availabilityGain;
+      state.dtAfter = { h: a.afterH, events: Math.round(a.eventsPerMonth) };
     }
   }
   $main.innerHTML = `
   ${header('CAPA 시뮬레이터 · 비가동 분석', capaSeg())}
+  ${conclusionBar()}
   <section class="card" aria-label="작업 지침 등록">
     <div class="head"><h2>작업 지침 · ${esc(d.name)}</h2><span class="muted">정기 PM·모델 교체·소모품 교체 지침을 작업 단위로 · 파일은 브라우저 안에서만 처리 · 예시는 합성</span>
       <div class="controls"><label class="btn" for="dtCsv">작업 지침 CSV 불러오기</label><input id="dtCsv" type="file" accept=".csv,text/csv" hidden><button type="button" class="btn ghost" id="dtSample">예시로</button><button type="button" class="btn ghost" id="dtTpl">빈 양식 받기</button></div></div>
@@ -1205,6 +1350,7 @@ function renderDown() {
       const result = Math.min(0.99, base + Math.max(0, state.dtGain || 0));
       st.availability = result;
       state.dtApplied[st.name] = { base, gain: state.dtGain || 0, result };
+      if (state.dtAfter) { st.plannedH = Math.round(state.dtAfter.h * 10) / 10; st.plannedPerMonth = state.dtAfter.events; }
     }
     state.capaView = 'line';
     render();
@@ -1234,6 +1380,7 @@ function renderSeq() {
 
   $main.innerHTML = `
   ${header('CAPA 시뮬레이터 · 설비 동작 분석', capaSeg())}
+  ${conclusionBar()}
   <section class="card" aria-label="설비 등록">
     <div class="head"><h2>설비 선택 · 등록</h2><span class="muted">Sequence CSV 머리글: step,unit,action,time_s (필수) · qty,x_pct,y_pct,resource,after (선택 · resource = 실제 동작 자원, after = 선행 step ; 구분) · 파일은 브라우저 안에서만 처리</span></div>
     <div class="head">
@@ -1248,9 +1395,9 @@ function renderSeq() {
   <section class="kpis" aria-label="설비 지표">
     ${kpi('설비 CT [s/개]', `${changed ? `${sec(ef.before.ctS)} → ` : ''}${sec(an.ctS)}`, an.ctBy.kind === 'unit' ? `유닛 점유 시간이 정함: ${esc(an.ctBy.name)}` : an.ctBy.kind === 'resource' ? `자원 부하가 정함: ${esc(an.ctBy.name)}` : '한 번에 1개 → 1개 처리 시간', changed && ef.ctDeltaS < 0 ? false : an.units.some((u) => u.status === 'near'))}
     ${kpi('시간당 처리량 [개/h]', `${changed ? `${int(ef.before.uph)} → ` : ''}${int(an.uph)}`, changed ? `${ef.uphDeltaPct >= 0 ? '+' : ''}${ef.uphDeltaPct.toFixed(1)}%` : '3600 ÷ CT')}
-    ${kpi(an.ctBy.kind === 'unit' ? '병목 유닛(점유)' : '병목 자원', esc(an.bottleneck), ef.bottleneckMoved ? `개선 후 ${esc(ef.before.bottleneck)} → ${esc(an.bottleneck)}로 이동` : `병목 후보(부하 ≥ 85%) ${an.units.filter((u) => u.status === 'near').length}개`, true)}
+    ${kpi(an.ctBy.kind === 'unit' ? '병목 유닛(점유)' : '병목 자원', esc(an.bottleneck), ef.bottleneckMoved ? `개선 후 ${esc(ef.before.bottleneck)} → ${esc(an.bottleneck)}로 이동` : `병목 후보(CT 대비 ≥ 85%, 자원·유닛) ${an.nearCount}개`, true)}
     ${kpi('1개 처리 시간 [s]', `${changed ? `${sec(ef.before.makespanS)} → ` : ''}${sec(an.makespanS)}`, `선후 관계·자원 점유 반영 · 자원 대기 합 ${sec(an.resourceWaitS)} s`)}
-    ${kpi('밸런스 효율 [%]', pct(an.balance), 'Σ 자원 부하 ÷ (자원 수 × CT)')}
+    ${kpi('유닛 밸런스 [%]', pct(an.unitBalance), 'Σ 유닛 점유 ÷ (유닛 수 × CT) · 스테이션 간 일 배분')}
   </section>
   <section class="card" aria-label="간트 차트">
     <div class="head"><h2>1개 처리 일정 · 간트 차트</h2>
@@ -1282,9 +1429,10 @@ function renderSeq() {
       <td><input type="text" style="width:100%" maxlength="500" data-note="${esc(st.step)}" value="${esc(e.note || '')}" placeholder="예: 대기 시간 센서 확인 방식으로 변경" aria-label="${esc(st.action)} 조치 내용"></td>
       <td class="${sc.critical ? 'bad' : ''}">${sc.start.toFixed(2)} ~ ${sc.end.toFixed(2)}${sc.waitS > 0 ? ` <span class="muted">(대기 ${sc.waitS.toFixed(2)})</span>` : ''}</td><td>${sec(u.loadS)}</td><td>${pct(u.load, 0)}</td><td class="${u.status === 'ok' ? '' : 'bad'}">${STATUS[u.status]}</td></tr>`; }).join('')}
     </tbody></table></div>
-    <div class="head"><label class="f">라인 CAPA 단계 <select id="lineStep">${lineSteps.map((n) => `<option ${n === '⑧ 검사' ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></label>
+    <div class="head"><label class="f">라인 CAPA 단계 <select id="lineStep">${lineSteps.map((n) => `<option ${n === (state.reflectStep || '⑧ 검사') ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></label>
       <button type="button" class="btn ghost" id="toLine">이 설비 CT를 라인 사이클타임으로 반영 →</button>
       <span class="muted">${sec(an.ctS)} s/개 ÷ 60 [s/min] = ${(an.ctS / 60).toFixed(3)} min/개·대 (설비 1대 기준)</span></div>
+    ${(() => { const target = state.steps.find((x) => x.name === (state.reflectStep || '⑧ 검사')); if (!target) return ''; const ratio = an.ctS / 60 / target.ctMin; const far = ratio < 0.5 || ratio > 2; return `<div class="${far ? 'errors' : 'okbox'}" style="list-style:none" role="status">현재 ${esc(target.name)} ${target.ctMin.toFixed(3)} min/개·대 → 반영 시 ${(an.ctS / 60).toFixed(3)} min/개·대 (${ratio.toFixed(2)}배)${far ? ' · 차이가 2배를 넘습니다. 같은 설비·같은 제품 기준인지 확인하세요(예시 설비 D는 동작 분석용 합성 예시라 라인 ⑧ 검사 값과 기준이 다릅니다). 그래도 반영하려면 버튼을 한 번 더 누르세요.' : ''}</div>`; })()}
   </section>
   ${designSection(eq)}
   <section class="card" aria-label="설계 단계 권고">
@@ -1349,6 +1497,7 @@ function renderSeq() {
       const au = state.audit;
       const r = { id: '', equipment: eq.name, unit: st.unit, action: st.action, beforeS: st.timeS, afterS: e.afterS, note: (e.note || '').trim(), date: today(), owner: au.owner.trim(), actionDate: au.actionDate || today(), workHours: au.workHours === '' ? NaN : Number(au.workHours) };
       if (au.vendor.trim()) r.vendor = au.vendor.trim();
+      if (st.type) r.type = st.type; // 같은 동작 분류끼리만 권고에 쓰기 위해
       const errs = validateRecord(r, { requireAudit: true });
       if (!r.note) errs.push('조치 내용을 적어 주세요.');
       if (errs.length) lines.push(`${st.step} ${st.action}: ${errs.join(' ')}`); else add.push({ ...r, id: recordId(r) });
@@ -1368,10 +1517,17 @@ function renderSeq() {
     state.seqMsg = { ok: !lines.length && saved, lines: [...(add.length ? [`${add.length}건을 개선 기록에 저장했습니다${saved ? '' : ' — 브라우저 저장소에 쓰지 못해 새로고침하면 사라집니다. JSON으로 내보내 두세요'}.`] : []), ...dupNote, ...lines] };
     render();
   });
+  $main.querySelector('#lineStep').addEventListener('change', (e) => { state.reflectStep = e.target.value; state.reflectCheck = null; render(); });
   $main.querySelector('#toLine').addEventListener('click', () => {
     const name = $main.querySelector('#lineStep').value;
     const step = state.steps.find((x) => x.name === name);
-    if (step) step.ctMin = an.ctS / 60; // 반올림하지 않는다(짧은 CT가 0이 되지 않도록). 화면 표시만 반올림
+    if (!step) return;
+    const v = an.ctS / 60; // 반올림하지 않는다(짧은 CT가 0이 되지 않도록). 화면 표시만 반올림
+    const ratio = v / step.ctMin;
+    const key = `${eq.id}|${name}|${v}`;
+    if ((ratio < 0.5 || ratio > 2) && state.reflectCheck !== key) { state.reflectCheck = key; state.seqMsg = { ok: false, lines: [`${name} 사이클타임이 ${ratio.toFixed(2)}배로 바뀝니다. 기준이 같은지 확인 후 한 번 더 누르면 반영합니다.`] }; render(); return; }
+    state.reflectCheck = null;
+    setCt(step, v);
     state.capaView = 'line';
     render();
   });

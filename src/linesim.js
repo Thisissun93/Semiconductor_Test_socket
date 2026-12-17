@@ -5,6 +5,8 @@
 //  - 버퍼: 단계 앞 대기열 최대 개수[개]. 다음 단계 버퍼가 차면 설비는 부품을 든 채로 배출 대기한다(blocked).
 //  - 배치: 배치 크기[개]가 모일 때까지 기다렸다가 한 번에 가공(예: 후경화 오븐).
 //  - 재작업: 재작업률 확률로 같은 단계에서 한 번 더 가공(단계마다 최대 1회 → 평균 부하 1 + 재작업률, 정적 식과 같은 가정).
+//  - 계획 정지(PM·모델 교체 등): 설비마다 월 계획 정지 시간[h/월·대]을 횟수[회/월]로 나눠 정해진 간격으로 멈춘다(설비끼리 엇갈리게).
+//    가동률은 계획 정지 + 고장을 모두 포함한 값이고, 고장 몫 가동률 = 가동률 ÷ (1 − 계획 정지 ÷ 월 가동 시간)으로 MTBF를 정한다.
 //  - 첫 단계는 자재가 끊기지 않는다고 본다(라인이 낼 수 있는 최대 처리량을 본다).
 import { rng } from './data.js';
 import { validateStep, lineCapacity } from './capa.js';
@@ -17,11 +19,22 @@ export const SIM_DEFAULTS = {
   '⑦ 탈형·후가공': { cv: 0.35, mttrMin: 45, buffer: 10, batch: 1 },
   '⑧ 검사': { cv: 0.25, mttrMin: 60, buffer: 10, batch: 1 },
 };
-export const SIM_FALLBACK = { cv: 0.25, mttrMin: 60, buffer: 10, batch: 1 };
-export const withSimDefaults = (s) => ({ ...SIM_FALLBACK, ...(SIM_DEFAULTS[s.name] || {}), ...s });
+export const SIM_FALLBACK = { cv: 0.25, mttrMin: 60, buffer: 10, batch: 1, plannedH: 0, plannedPerMonth: 0 };
+export const withSimDefaults = (s) => { const x = { ...SIM_FALLBACK, ...(SIM_DEFAULTS[s.name] || {}), ...s }; if (!Number.isFinite(x.idealCtMin)) x.idealCtMin = x.ctMin; return x; };
 
-export function validateSimStep(s, isFirst) {
+// 계획 정지를 뺀 고장 몫 가동률. hours = 월 가동 시간[h/월]
+export function unplannedAvailability(s, hours) {
+  const share = hours > 0 ? (s.plannedH || 0) / hours : 0;
+  return share >= 1 ? 1 : Math.min(1, s.availability / (1 - share));
+}
+
+export function validateSimStep(s, isFirst, hours) {
   const e = validateStep(s);
+  if (!(Number.isFinite(s.plannedH) && s.plannedH >= 0)) e.push(`${s.name}: 계획 정지[h/월·대]는 0 이상이어야 합니다.`);
+  else if (Number.isFinite(hours) && s.plannedH > 0 && s.plannedH / hours > 1 - s.availability + 1e-9) e.push(`${s.name}: 계획 정지 ${s.plannedH} h/월이 가동률 손실 ${Math.round((1 - s.availability) * hours * 10) / 10} h/월(= (1 − 가동률) × 월 가동 시간)보다 큽니다. 가동률을 낮추거나 계획 정지를 줄여 주세요.`);
+  if (!(Number.isInteger(s.plannedPerMonth) && s.plannedPerMonth >= 0 && s.plannedPerMonth <= 1000)) e.push(`${s.name}: 계획 정지 횟수[회/월]는 0~1,000 정수여야 합니다.`);
+  else if (s.plannedH > 0 && s.plannedPerMonth === 0) e.push(`${s.name}: 계획 정지 시간이 있으면 횟수[회/월]도 1 이상이어야 합니다.`);
+  if (!(Number.isFinite(s.idealCtMin) && s.idealCtMin > 0 && s.idealCtMin <= s.ctMin + 1e-12)) e.push(`${s.name}: 이상 사이클타임[min/개·대]은 0 초과, 사이클타임 이하여야 합니다.`);
   if (!(Number.isFinite(s.cv) && s.cv >= 0 && s.cv <= 2)) e.push(`${s.name}: 사이클타임 CV는 0~2 사이여야 합니다.`);
   if (!(Number.isFinite(s.mttrMin) && s.mttrMin > 0 && s.mttrMin <= 10000)) e.push(`${s.name}: MTTR[min]은 0 초과 10,000 이하여야 합니다.`);
   if (!(Number.isInteger(s.batch) && s.batch >= 1 && s.batch <= 500)) e.push(`${s.name}: 배치 크기[개]는 1~500 정수여야 합니다.`);
@@ -36,7 +49,7 @@ export function validateSim(steps, opts) {
   const e = [];
   if (!steps.length) e.push('단계가 하나 이상 필요합니다.');
   if (steps.length > 30) e.push('단계는 30개까지입니다.');
-  steps.forEach((s, i) => e.push(...validateSimStep(s, i === 0)));
+  steps.forEach((s, i) => e.push(...validateSimStep(s, i === 0, opts.hours)));
   if (!(Number.isFinite(opts.hours) && opts.hours >= 1 && opts.hours <= 2000)) e.push('측정 시간[h/월]은 1~2,000이어야 합니다.');
   if (!(Number.isFinite(opts.warmupHours) && opts.warmupHours >= 0 && opts.warmupHours <= 2000)) e.push('예열 시간[h]은 0~2,000이어야 합니다.');
   if (!(Number.isInteger(opts.reps) && opts.reps >= 2 && opts.reps <= 30)) e.push('반복 횟수[회]는 2~30 정수여야 합니다.');
@@ -121,12 +134,23 @@ export function simulateOnce(steps, { hours, warmupHours = 0, seed = 1, traceEve
   const machines = [];
   const byStep = steps.map(() => []);
   steps.forEach((s, i) => {
-    const mtbf = s.availability >= 1 ? Infinity : (s.mttrMin * s.availability) / (1 - s.availability);
+    const au = unplannedAvailability(s, hours);
+    const mtbf = au >= 1 ? Infinity : (s.mttrMin * au) / (1 - au);
+    const nPm = s.plannedH > 0 ? s.plannedPerMonth : 0;
+    const pmGap = nPm ? (hours * 60) / nPm : 0; // 계획 정지 간격[min]
+    const pmDur = nPm ? (s.plannedH * 60) / nPm : 0; // 1회 계획 정지[min]
     for (let j = 0; j < s.machines; j++) {
-      const m = { i, mode: 'idle', parts: [], endAt: 0, remain: 0, ver: 0, prev: 'idle', last: 0, acc: { idle: 0, busy: 0, blocked: 0, down: 0 }, blockedSince: 0, mtbf, R: stream(i, j, 1), F: stream(i, j, 2) };
+      const m = { i, mode: 'idle', parts: [], endAt: 0, remain: 0, ver: 0, prev: 'idle', last: 0, acc: { idle: 0, busy: 0, blocked: 0, down: 0 }, blockedSince: 0, mtbf, R: stream(i, j, 1), F: stream(i, j, 2), downN: 0, pmAt: 0, pmAcc: 0 };
       machines.push(m);
       byStep[i].push(m);
       if (Number.isFinite(mtbf)) heap.push({ t: m.F.exp(mtbf), type: 'fail', m });
+      if (nPm) {
+        // 설비 j는 간격의 (j + 0.5) ÷ 대수 지점에서 멈춘다(같은 단계 설비가 동시에 서지 않게). 측정 구간 시작(warm) 기준, 예열 구간에도 같은 주기로 둔다.
+        const first = warm + (pmGap * (j + 0.5)) / s.machines;
+        let t0 = first;
+        while (t0 - pmGap >= 0) t0 -= pmGap;
+        for (let tk = t0; tk < end; tk += pmGap) heap.push({ t: tk, type: 'pmStart', m, dur: pmDur });
+      }
     }
   });
   const setMode = (m, mode) => { m.acc[m.mode] += clip(m.last, t); m.last = t; m.mode = mode; };
@@ -207,6 +231,23 @@ export function simulateOnce(steps, { hours, warmupHours = 0, seed = 1, traceEve
     if (rework) tryStartStep(m.i);
   }
 
+  // 고장과 계획 정지가 겹칠 수 있어 정지 사유 개수(downN)로 관리한다. 0 → 1이면 멈추고, 1 → 0이면 하던 일을 잇는다.
+  function enterDown(m) {
+    if (m.downN++ > 0) return;
+    m.prev = m.mode;
+    if (m.mode === 'busy') { m.remain = m.endAt - t; m.ver++; }
+    setMode(m, 'down');
+  }
+  function leaveDown(m) {
+    if (--m.downN > 0) return;
+    if (m.prev === 'busy') { setMode(m, 'busy'); m.endAt = t + m.remain; heap.push({ t: m.endAt, type: 'finish', m, ver: ++m.ver }); } else if (m.prev === 'blocked') {
+      setMode(m, 'blocked');
+      m.blockedSince = t;
+      settle(m, pushOut(m));
+    } else { setMode(m, 'idle'); tryStart(m); }
+  }
+
+  for (const m of machines) m.pmAt = -1;
   for (const m of machines) tryStart(m);
   if (traceEvery > 0) nextTrace = warm;
   while (heap.size) {
@@ -221,21 +262,23 @@ export function simulateOnce(steps, { hours, warmupHours = 0, seed = 1, traceEve
       if (ev.ver !== m.ver || m.mode !== 'busy') continue;
       onFinish(m);
     } else if (ev.type === 'fail') {
-      m.prev = m.mode;
-      if (m.mode === 'busy') { m.remain = m.endAt - t; m.ver++; }
-      setMode(m, 'down');
+      enterDown(m);
       heap.push({ t: t + m.F.exp(steps[m.i].mttrMin), type: 'repair', m });
     } else if (ev.type === 'repair') {
       heap.push({ t: t + m.F.exp(m.mtbf), type: 'fail', m });
-      if (m.prev === 'busy') { setMode(m, 'busy'); m.endAt = t + m.remain; heap.push({ t: m.endAt, type: 'finish', m, ver: ++m.ver }); } else if (m.prev === 'blocked') {
-        setMode(m, 'blocked');
-        m.blockedSince = t;
-        settle(m, pushOut(m));
-      } else { setMode(m, 'idle'); tryStart(m); }
+      leaveDown(m);
+    } else if (ev.type === 'pmStart') {
+      m.pmAt = t;
+      enterDown(m);
+      heap.push({ t: t + ev.dur, type: 'pmEnd', m });
+    } else if (ev.type === 'pmEnd') {
+      m.pmAcc += clip(m.pmAt, t);
+      m.pmAt = -1;
+      leaveDown(m);
     }
   }
   t = end;
-  for (const m of machines) setMode(m, m.mode);
+  for (const m of machines) { setMode(m, m.mode); if (m.pmAt >= 0) m.pmAcc += clip(m.pmAt, end); }
   for (let i = 0; i < n; i++) qTouch(i);
   wipTouch();
   if (traceEvery > 0) while (nextTrace <= end) { trace.push({ h: (nextTrace - warm) / 60, wip, q: queue.map((q, i) => q.length + reworkQ[i].length) }); nextTrace += traceEvery * 60; }
@@ -245,7 +288,8 @@ export function simulateOnce(steps, { hours, warmupHours = 0, seed = 1, traceEve
     const tot = byStep[i].length * win;
     const sum = (k) => byStep[i].reduce((a, m) => a + m.acc[k], 0);
     const f = Object.fromEntries(MODES.map((k) => [k, tot > 0 ? sum(k) / tot : 0]));
-    return { name: s.name, starved: f.idle, busy: f.busy, blocked: f.blocked, down: f.down, avgQueue: win > 0 ? qArea[i] / win : 0, maxQueue: qMax[i] };
+    const planned = tot > 0 ? byStep[i].reduce((a, m) => a + m.pmAcc, 0) / tot : 0;
+    return { name: s.name, starved: f.idle, busy: f.busy, blocked: f.blocked, down: f.down, planned: Math.min(planned, f.down), avgQueue: win > 0 ? qArea[i] / win : 0, maxQueue: qMax[i] };
   });
   lts.sort((a, b) => a - b);
   return {
@@ -284,7 +328,7 @@ export function simulateLine(rawSteps, { hours, warmupHours = 72, reps = 5, seed
   const avg = (f) => runs.reduce((a, r) => a + f(r), 0) / reps;
   const stepStats = steps.map((s, i) => ({
     name: s.name,
-    starved: avg((r) => r.steps[i].starved), busy: avg((r) => r.steps[i].busy), blocked: avg((r) => r.steps[i].blocked), down: avg((r) => r.steps[i].down),
+    starved: avg((r) => r.steps[i].starved), busy: avg((r) => r.steps[i].busy), blocked: avg((r) => r.steps[i].blocked), down: avg((r) => r.steps[i].down), planned: avg((r) => r.steps[i].planned),
     avgQueue: avg((r) => r.steps[i].avgQueue), maxQueue: Math.max(...runs.map((r) => r.steps[i].maxQueue)),
   }));
   const staticRes = lineCapacity(steps, hours, 0);
@@ -312,4 +356,30 @@ export function bufferSweep(rawSteps, sizes, opts) {
     const r = simulateLine(steps, opts);
     return { buffer: b, throughput: r.throughput, avgWip: r.avgWip, avgLeadH: r.avgLeadH, bottleneck: r.bottleneck };
   });
+}
+
+// 손실 폭포(한 단계, 설비 전체): 계획 시간에서 손실을 빼 양품 생산 시간까지. 단위 h/월.
+//  계획 정지 = 시뮬레이션에서 잰 계획 정지 비율 · 계획 외 정지 = 정지 − 계획 정지
+//  자재 대기 = starved · 배출 대기 = blocked
+//  가공 시간 중 성능 손실 = 가공 × (1 − 이상 CT ÷ CT) · 재작업 = 가공 × 이상 CT ÷ CT × 재작업률 ÷ (1 + 재작업률)
+//  양품 생산 시간 = 가공 × 이상 CT ÷ CT ÷ (1 + 재작업률) → 개/월 = 양품 생산 시간 × 60 ÷ (이상 CT × 배치 크기) × 배치 크기
+export function lossWaterfall(rawStep, stepStat, hours) {
+  const s = withSimDefaults(rawStep);
+  const total = s.machines * hours;
+  const busy = stepStat.busy * total;
+  const plannedH = stepStat.planned * total;
+  const speed = s.ctMin > 0 ? s.idealCtMin / s.ctMin : 1;
+  const r = s.reworkRate;
+  const bars = [
+    { key: 'planned', label: '계획 정지(PM·교체)', h: plannedH },
+    { key: 'unplanned', label: '계획 외 정지(고장)', h: Math.max(0, stepStat.down * total - plannedH) },
+    { key: 'starved', label: '자재 대기(앞 공정)', h: stepStat.starved * total },
+    { key: 'blocked', label: '배출 대기(뒤 공정)', h: stepStat.blocked * total },
+    { key: 'speed', label: '성능 손실(이상 CT 대비)', h: busy * (1 - speed) },
+    { key: 'rework', label: '재작업', h: (busy * speed * r) / (1 + r) },
+  ];
+  const goodH = (busy * speed) / (1 + r);
+  const perUnitH = s.idealCtMin / 60; // 이상 속도로 1개 만드는 데 드는 설비 시간[h/개·대]
+  for (const b of bars) { b.share = total > 0 ? b.h / total : 0; b.units = b.h / perUnitH; }
+  return { name: s.name, totalH: total, bars, goodH, goodShare: total > 0 ? goodH / total : 0, goodUnits: goodH / perUnitH };
 }

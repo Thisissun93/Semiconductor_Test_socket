@@ -39,7 +39,12 @@ export function applyOption(rawSteps, o) {
     if (s.name !== o.step) return s;
     switch (o.type) {
       case 'machine': return { ...s, machines: s.machines + o.amount };
-      case 'ct': return { ...s, ctMin: s.ctMin * (1 - o.amount / 100) };
+      case 'ct': {
+        // 이상 CT는 사이클타임을 넘을 수 없다: 같게 두었으면 같이 줄이고, 아니면 새 CT 이하로 맞춘다.
+        const ct = s.ctMin * (1 - o.amount / 100);
+        const same = Math.abs(s.idealCtMin - s.ctMin) < 1e-12;
+        return { ...s, ctMin: ct, idealCtMin: same ? ct : Math.min(s.idealCtMin, ct) };
+      }
       case 'rework': return { ...s, reworkRate: s.reworkRate * (1 - o.amount / 100) };
       case 'buffer': return { ...s, buffer: s.buffer + o.amount };
       case 'mttr': {
