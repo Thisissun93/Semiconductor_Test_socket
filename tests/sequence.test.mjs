@@ -82,8 +82,8 @@ test('설계 권고: 설계안 B — 병목 테스터(11 s)와 병목 후보 얼
   assert.equal(rec.analysis.bottleneck, '테스터');
   assert.deepEqual(rec.items.slice(0, 2).map((i) => [i.step, i.level, i.matches[0].r.id]), [['B5', 'need', 'K3'], ['B3', 'need', 'K1']]);
   close(rec.items[1].estS, 10 * 6 / 11);
-  // 핸들러 7 s(64%)는 병목 후보가 아니므로 픽업·안착은 '참고'
-  assert.equal(rec.items.find((i) => i.step === 'B2').level, 'info');
+  // 핸들러 7 s(64%)는 병목 후보가 아니고, 과거 기록과 유닛 이름도 달라(점수 0.675 < 0.75) 참고에서도 빠짐
+  assert.equal(rec.items.find((i) => i.step === 'B2'), undefined);
   // 예상 CT: 테스터 8 × 6/9 + 3 = 8.33 s, 얼라인 5.45 s, 핸들러 7 s → 8.33 s
   close(rec.expected.ctS, 8 * 6 / 9 + 3, 1e-9);
   assert.equal(rec.items.find((i) => i.step === 'B7'), undefined, '기록도 없고 병목도 아닌 동작은 빠짐');
@@ -134,13 +134,15 @@ test('리뷰 반영: 300개 동작 × 기록 2,000건 권고가 2초 안에 끝�
   assert.ok(rec.items.length > 0);
 });
 
-test('정밀화: 공유 자원(resource)으로 묶으면 이송 로봇이 병목, 유닛 묶음과 다름', async () => {
+test('정밀화: 자원 부하(이송 로봇 11 s)보다 검사 유닛 점유 시간(12 s)이 길면 유닛 점유가 CT를 정함', async () => {
   const { SAMPLE_SEQ_C, schedule } = await import('../src/sequence.js');
   const { steps, errors } = parseSequenceCsv(SAMPLE_SEQ_C);
   assert.deepEqual(errors, []);
   const an = analyzeSequence(steps);
-  assert.equal(an.bottleneck, '이송 로봇');
-  close(an.ctS, 2 + 3 + 2 + 4);
+  close(an.units.find((u) => u.unit === '이송 로봇').loadS, 2 + 3 + 2 + 4);
+  assert.deepEqual(an.ctBy, { kind: 'unit', name: '전기 검사' });
+  assert.equal(an.bottleneck, '전기 검사');
+  close(an.ctS, 12); // C5 시작 18 s ~ C7 끝 30 s
   close(an.makespanS, 34);
   // 렌즈 에어 블로(C9)는 비전(C4) 뒤에 병렬로 진행되어 임계 경로가 아님
   const c9 = an.schedule.find((x) => x.step === 'C9');
@@ -176,4 +178,78 @@ test('리뷰 반영: 한 번에 1개만 모드는 권고·질문문도 같은 CT
   assert.ok(rec.expected.ctS < 32);
   const txt = buildPrompt('A', steps, rec);
   assert.ok(txt.includes('한 번에 1개만') && txt.includes('설비 CT 32 s/개'));
+});
+
+test('세분화 예시 D: 44개 동작, 동시·겹침·지연 관계, CT는 검사부 점유 11.8 s(테스터 부하 7.5 s보다 김)', async () => {
+  const { SAMPLE_SEQ_D, designChecks } = await import('../src/sequence.js');
+  const { steps, errors } = parseSequenceCsv(SAMPLE_SEQ_D);
+  assert.deepEqual(errors, []);
+  assert.equal(steps.length, 44);
+  const an = analyzeSequence(steps);
+  close(an.ctS, 11.8, 1e-9);
+  assert.deepEqual(an.ctBy, { kind: 'unit', name: '검사부' });
+  close(an.units.find((u) => u.unit === '테스터').loadS, 7.5, 1e-9);
+  const at = (id) => an.schedule.find((x) => x.step === id);
+  close(at('D03').start, at('D01').start); // D01:S → 동시 시작
+  close(at('D05').start, at('D04').end - 0.05, 1e-9); // D04-0.05 → 겹침
+  close(at('D25').start, at('D24').end - 0.2, 1e-9);
+  close(at('D20').start, at('D19').end, 1e-9); // 비전 PC는 D16 뒤 비어 있음
+  assert.ok(at('D22').start >= at('D20').end - 1e-9, '같은 비전 PC는 겹치지 않음');
+  assert.equal(at('D43').mode, '수작업');
+  close(an.byType['고정 대기'].totalS, 1.6, 1e-9);
+  const dc = designChecks(steps);
+  assert.equal(dc.items[0].step, 'D27');
+  close(dc.items[0].ctGainS, 1.0, 1e-5); // 검사부 점유 안 고정 대기 → CT 직접 감소
+  close(dc.items.find((x) => x.step === 'D06').ctGainS, 0, 1e-6); // 이송부 대기는 CT 영향 없음
+  assert.ok(dc.items.find((x) => x.step === 'D06').leadGainS > 0, '1개 처리 시간에는 영향');
+  close(dc.station.doubledCt, 7.5, 1e-9);
+  assert.equal(dc.station.nextLimit, '자원 부하');
+  close(dc.station.coreS, 7.5, 1e-9);
+});
+
+test('after 관계 문법: +지연 / −겹침 / :S 시작-시작, 잘못된 형식·범위는 행 오류', async () => {
+  const { parseAfterToken, schedule } = await import('../src/sequence.js');
+  const ids = new Set(['A', 'B-1']);
+  assert.deepEqual(parseAfterToken('A', ids), { id: 'A', rel: 'FS', lag: 0 });
+  assert.deepEqual(parseAfterToken('A+0.2', ids), { id: 'A', rel: 'FS', lag: 0.2 });
+  assert.deepEqual(parseAfterToken('A-0.15', ids), { id: 'A', rel: 'FS', lag: -0.15 });
+  assert.deepEqual(parseAfterToken('A:S+0.1', ids), { id: 'A', rel: 'SS', lag: 0.1 });
+  assert.deepEqual(parseAfterToken('B-1', ids), { id: 'B-1', rel: 'FS', lag: 0 }, '이름이 그대로 있으면 이름 우선');
+  assert.equal(parseAfterToken('A+99999', ids), null);
+  const sh = schedule(parseSequenceCsv('step,unit,action,time_s,resource,after\nA,u,x,2,R1,\nB,u,y,1,R2,A:S+0.5\nC,u,z,1,R3,A-5').steps);
+  assert.deepEqual(sh.items.map((x) => x.start), [0, 0.5, 0], '겹침이 0 s 앞으로는 못 감');
+  assert.ok(parseSequenceCsv('step,unit,action,time_s,after\nA,u,x,1,\nB,u,y,1,A:Q').errors[0].includes('형식'));
+  assert.ok(parseSequenceCsv('step,unit,action,time_s,type\nA,u,x,1,점프').errors[0].includes('type'));
+  assert.ok(parseSequenceCsv('step,unit,action,time_s,mode\nA,u,x,1,반자동').errors[0].includes('mode'));
+});
+
+test('유닛 수용 개수 = 유닛 동작 자원 qty 최솟값 → 점유 시간을 나눔', () => {
+  const { steps } = parseSequenceCsv('step,unit,action,time_s,qty,resource\nA,검사부,측정,6,2,테스터\nB,검사부,배출,2,2,셔틀');
+  const an = analyzeSequence(steps);
+  close(an.unitSpans[0].perPartS, 4);
+  close(an.ctS, 4);
+});
+
+test('개선 기록 이력: 새 기록은 담당자·조치 일자·작업 시간 필수, 예전 기록은 없어도 읽음, 검색', async () => {
+  const { filterRecords } = await import('../src/sequence.js');
+  const base = { equipment: '검사기 D', unit: '검사부', action: '접촉 안정화', beforeS: 1, afterS: 0.4, note: '안정화 시간 실측 근거로 단축', date: '2026-12-17' };
+  assert.equal(validateRecord(base).length, 0, '예전 형식 허용');
+  const need = validateRecord(base, { requireAudit: true });
+  assert.ok(need.some((e) => e.includes('담당자')) && need.some((e) => e.includes('조치 일자')) && need.some((e) => e.includes('작업 시간')));
+  const ok = { ...base, owner: '설비기술 A', actionDate: '2026-12-16', vendor: '장비사 K', workHours: 2.5 };
+  assert.deepEqual(validateRecord(ok, { requireAudit: true }), []);
+  assert.ok(validateRecord({ ...ok, actionDate: '2026-12-18' }).some((e) => e.includes('늦을 수 없')));
+  assert.ok(validateRecord({ ...ok, actionDate: '2026-02-30' }).some((e) => e.includes('조치 일자')));
+  assert.ok(validateRecord({ ...ok, workHours: 0 }).some((e) => e.includes('작업 시간')));
+  const p = parseKnowledge(JSON.stringify([ok, base]));
+  assert.equal(p.records.length, 2);
+  assert.equal(p.records[0].vendor, '장비사 K');
+  assert.notEqual(p.records[0].id, p.records[1].id, '이력 필드도 id에 반영');
+  const all = [...SAMPLE_RECORDS, ...p.records];
+  assert.equal(filterRecords(all, { q: '장비사' }).length, 1);
+  assert.equal(filterRecords(all, { q: '설비기술' }).length, 1 + SAMPLE_RECORDS.filter((r) => r.owner.startsWith('설비기술')).length);
+  assert.equal(filterRecords(all, { q: '장비사 안정화' }).length, 1, '여러 단어는 모두 포함');
+  assert.equal(filterRecords(all, { from: '2026-12-01' }).length, 2);
+  assert.equal(filterRecords(all, { to: '2026-08-31' }).length, 2);
+  for (const r of SAMPLE_RECORDS) assert.deepEqual(validateRecord(r, { requireAudit: true }), []);
 });
