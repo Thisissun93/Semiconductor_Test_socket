@@ -1350,10 +1350,12 @@ function renderDown() {
     if (st) {
       const prev = state.dtApplied[st.name];
       const base = prev && Math.abs(st.availability - prev.result) < 1e-9 ? prev.base : st.availability;
-      const result = Math.min(0.99, base + Math.max(0, state.dtGain || 0));
+      // 개선분은 부호 그대로(수행 강화로 정지가 늘면 가동률도 내려감). 상한 99%, 그리고 계획 정지 몫(계획 정지 ÷ 월 가동 시간)을 넘지 않게.
+      if (state.dtAfter) { st.plannedH = Math.round(state.dtAfter.h * 10) / 10; st.plannedPerMonth = pmCount(state.dtAfter.events, st.plannedH); }
+      const room = state.hours > 0 ? 1 - (st.plannedH || 0) / state.hours : 1;
+      const result = Math.max(0.01, Math.min(0.99, room, base + (state.dtGain || 0)));
       st.availability = result;
       state.dtApplied[st.name] = { base, gain: state.dtGain || 0, result };
-      if (state.dtAfter) { st.plannedH = Math.round(state.dtAfter.h * 10) / 10; st.plannedPerMonth = pmCount(state.dtAfter.events, st.plannedH); }
     }
     state.capaView = 'line';
     render();

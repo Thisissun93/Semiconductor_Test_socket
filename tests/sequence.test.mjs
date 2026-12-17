@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseSequenceCsv, analyzeSequence, improvementEffect, nameSimilarity, canonicalTags, validateRecord, parseKnowledge, recommend, buildPrompt, SAMPLE_SEQ_A, SAMPLE_SEQ_B, SAMPLE_RECORDS } from '../src/sequence.js';
+import { parseSequenceCsv, analyzeSequence, improvementEffect, nameSimilarity, canonicalTags, validateRecord, parseKnowledge, recommend, buildPrompt, recordId, SAMPLE_SEQ_A, SAMPLE_SEQ_B, SAMPLE_RECORDS } from '../src/sequence.js';
 
 const close = (a, b, tol = 1e-9) => assert.ok(Math.abs(a - b) <= tol, `${a} ≠ ${b}`);
 
@@ -293,4 +293,13 @@ test('점검 반영: 참고 권고는 같은 기록을 한 동작에만, 분류�
   assert.ok(an.unitBalance > an.balance, '축 단위 자원 밸런스보다 유닛 밸런스가 의미 있게 큼');
   assert.equal(an.nearCount, an.units.filter((u) => u.status === 'near').length + an.unitSpans.filter((x) => x.status === 'near').length);
   assert.ok(validateRecord({ ...SAMPLE_RECORDS[0], type: '점프' }).some((e) => e.includes('동작 분류')));
+});
+
+test('동작 분류가 없는 기록은 이전 ID 형식 유지, 있으면 다른 ID', () => {
+  const r = { equipment: 'E', unit: 'U', action: 'a', beforeS: 2, afterS: 1, date: '2026-01-01', note: 'n' };
+  const key = ['E', 'U', 'a', 2, 1, '2026-01-01', 'n', '', '', '', ''].map((x) => String(x).trim()).join('|');
+  let h = 0x811c9dc5;
+  for (let i = 0; i < key.length; i++) { h ^= key.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  assert.equal(recordId(r), `R-${h.toString(16).padStart(8, '0')}`);
+  assert.notEqual(recordId({ ...r, type: '이동' }), recordId(r));
 });

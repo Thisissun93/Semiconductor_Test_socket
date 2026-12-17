@@ -365,7 +365,7 @@ export function filterRecords(records, { q = '', from = '', to = '' } = {}) {
 
 // 기록 내용으로 만든 식별자(FNV-1a). id가 없는 기록끼리도 내용이 다르면 겹치지 않고, 같은 기록은 같은 값이 된다.
 export function recordId(r) {
-  const key = [r.equipment, r.unit, r.action, r.beforeS, r.afterS, r.date, r.note, r.owner ?? '', r.actionDate ?? '', r.vendor ?? '', r.workHours ?? '', r.type ?? ''].map((x) => String(x).trim()).join('|');
+  const key = [r.equipment, r.unit, r.action, r.beforeS, r.afterS, r.date, r.note, r.owner ?? '', r.actionDate ?? '', r.vendor ?? '', r.workHours ?? '', ...(r.type ? [r.type] : [])].map((x) => String(x).trim()).join('|'); // 분류가 없으면 이전 형식 그대로(기존 ID 유지)
   let h = 0x811c9dc5;
   for (let i = 0; i < key.length; i++) { h ^= key.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
   return `R-${h.toString(16).padStart(8, '0')}`;
