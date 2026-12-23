@@ -8,6 +8,8 @@
 
 ![핀 맵 분석 화면](docs/img/pinmap.png)
 
+
+> **CAPA 시뮬레이터 확장판**은 별도 저장소 [Line-CAPA-Simulator](https://github.com/Thisissun93/Line-CAPA-Simulator)에서 이어 갑니다(설비 5대 배치도, 설비·유닛 교체 시 병목 이동·Takt·회수 기간 비교). 이 저장소의 C 화면은 테스트 소켓 예시 그대로 유지합니다.
 ---
 
 ## 한눈에
